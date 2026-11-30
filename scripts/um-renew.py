@@ -82,6 +82,10 @@ try:  # log hygiene is a convenience; a missing copy must not stop a renewal
     import um_logs
 except ImportError:  # pragma: no cover
     um_logs = None
+try:  # request counts are statistics; never let them break a renewal
+    import um_usage
+except ImportError:  # pragma: no cover
+    um_usage = None
 
 UPSTREAM_BASE = os.environ.get("UM_UPSTREAM_BASE", "https://chat.genai.um.edu.mo")
 PROBE_PATH = "/api/models"
@@ -724,8 +728,23 @@ def main() -> int:
         release_lock()
 
 
+def record_log_usage() -> None:
+    """Refresh the request counts the settings page reads.
+
+    One pass over the access log (~1.6 MB) per cycle. Best effort: a statistics
+    scan must never cost a renewal.
+    """
+    if um_usage is None:
+        return
+    try:
+        um_usage.maintenance(proxy_log=HOME / "proxy.log")
+    except Exception as exc:  # noqa: BLE001 - statistics are optional
+        log(f"request-count scan failed: {type(exc).__name__}: {exc}")
+
+
 def watchdog_cycle(args) -> int:
     tidy_logs()
+    record_log_usage()
     proxy_ok = ensure_proxy()
     now = time.time()
     exp = token_expiry()

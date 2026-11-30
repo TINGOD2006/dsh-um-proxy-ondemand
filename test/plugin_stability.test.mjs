@@ -1,7 +1,16 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { test, mock } from 'node:test'
 import { setImmediate as tick } from 'node:timers/promises'
 import * as realProxy from '../lib/proxy.js'
+import { readLedger } from '../lib/usage.js'
+
+// 用量帳本會落地：把 UM_OPENCODE_HOME 指到暫存目錄，測試不碰真實的
+// ~/.um-opencode/um-usage.json。
+const usageHome = fs.mkdtempSync(path.join(os.tmpdir(), 'um-plugin-usage-'))
+process.env.UM_OPENCODE_HOME = usageHome
 
 let healthImpl, ensureImpl, stopImpl, stateImpl
 // 警告會落地到 ~/.um-opencode/plugin.log；測試不能污染真的那份。
@@ -126,4 +135,43 @@ test('a warning is also written to the plugin log, not just the console', async 
   assert.match(logged[0][2], /idle stop incomplete/)
   stopImpl = async () => ({ ok: true, stopped: true })
   await plugin.dispose()
+})
+
+test('串流的 usage 與回傳模型會被記進用量帳本', async () => {
+  reset()
+  const before = readLedger(usageHome).totals.requests
+  const plugin = setup()
+  const chunks = [
+    { type: 'text', text: 'hi' },
+    { type: 'usage', usage: { prompt_tokens: 10, completion_tokens: 5 } },
+    { type: 'finish', replayState: { response: { responseModel: 'DeepSeek-V4.1-Flash' } } },
+  ]
+  for await (const value of plugin.stream(() => (async function* () { for (const chunk of chunks) yield chunk })())) {}
+  await plugin.dispose()
+
+  const ledger = readLedger(usageHome)
+  assert.equal(ledger.totals.requests, before + 1)
+  assert.equal(ledger.totals.prompt, 10)
+  assert.equal(ledger.totals.completion, 5)
+  assert.equal(ledger.totals.total, 15)
+  assert.equal(ledger.byModel['DeepSeek-V4.1-Flash'].total, 15)
+})
+
+test('串流拋錯記成 failed，但 usage 仍然算進帳本', async () => {
+  reset()
+  const before = readLedger(usageHome).totals
+  const plugin = setup()
+  const iterator = plugin.stream(() => (async function* () {
+    yield { type: 'usage', usage: { prompt_tokens: 2, completion_tokens: 0 } }
+    throw new Error('upstream exploded')
+  })())
+  await assert.rejects(async () => {
+    for await (const value of iterator) void value
+  }, /upstream exploded/)
+  await plugin.dispose()
+
+  const totals = readLedger(usageHome).totals
+  assert.equal(totals.requests, before.requests + 1)
+  assert.equal(totals.failed, before.failed + 1)
+  assert.equal(totals.prompt, before.prompt + 2)
 })

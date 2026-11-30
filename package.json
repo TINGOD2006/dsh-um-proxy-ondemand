@@ -49,7 +49,7 @@
     "um:models": "python -B scripts/um-models-sync.py",
     "um:models:apply": "python -B scripts/um-models-sync.py --apply",
     "um:health": "python -B scripts/um-health.py",
-    "test:unit": "node test/efficiency_unit.mjs && node test/paths_unit.mjs",
+    "test:unit": "node test/efficiency_unit.mjs && node test/paths_unit.mjs && node test/usage_unit.mjs",
     "test:always-on": "node test/always_on.mjs",
     "test:stability": "node --test test/proxy_stability.test.mjs && node --experimental-test-module-mocks --test test/plugin_stability.test.mjs",
     "test:settings": "node test/settings_api.test.mjs",

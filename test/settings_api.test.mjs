@@ -31,6 +31,7 @@ import {
   settingDefaults,
   tokenInfo,
 } from '../lib/settings-api.js'
+import { emptyLedger, recordRequest } from '../lib/usage.js'
 
 const ENTRY_ID = 'dsh-um-proxy-ondemand'
 
@@ -725,6 +726,51 @@ test('GET /logs：壞掉的 JSON 當成沒有快照', async () => {
 
   assert.equal(res.status, 200)
   assert.equal(res.body.available, false)
+})
+
+// ── 用量 ──────────────────────────────────────────────────────────────────
+
+test('GET /usage：沒有帳本時回 0，而不是 500', async () => {
+  const { route } = mount({}, baseOptions)
+  const res = await call(route, 'GET', '/usage')
+
+  assert.equal(res.status, 200)
+  assert.equal(res.body.ok, true)
+  assert.equal(res.body.tokens.totals.requests, 0)
+  assert.equal(res.body.tokens.hasUsage, false)
+  assert.equal(res.body.requests.available, false)
+})
+
+test('GET /usage：token 帳本與 proxy.log 請求數分開回', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'um-usage-api-'))
+  const ledger = recordRequest(emptyLedger(Date.now()), { model: 'M', prompt: 10, completion: 5 })
+  fs.writeFileSync(path.join(home, 'um-usage.json'), JSON.stringify(ledger))
+  fs.writeFileSync(
+    path.join(home, 'um-log-usage.json'),
+    JSON.stringify({
+      checkedAt: 1,
+      totals: { requests: 255, chat: 200, failed: 3 },
+      byDay: { '2026-12-01': { requests: 3, chat: 2, failed: 0 } },
+    }),
+  )
+  const { route } = mount({}, { ...baseOptions, home })
+  const res = await call(route, 'GET', '/usage')
+
+  assert.equal(res.body.tokens.totals.requests, 1)
+  assert.equal(res.body.tokens.totals.total, 15)
+  assert.equal(res.body.tokens.models[0].model, 'M')
+  assert.equal(res.body.requests.available, true)
+  assert.equal(res.body.requests.totals.chat, 200)
+})
+
+test('GET /usage：記憶體帳本優先，還沒落盤的幾筆也看得到', async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'um-usage-api-'))
+  const fresh = recordRequest(emptyLedger(Date.now()), { model: 'M2', prompt: 1, completion: 1 })
+  const { route } = mount({}, { ...baseOptions, home, usageStore: { ledger: fresh } })
+  const res = await call(route, 'GET', '/usage')
+
+  assert.equal(res.body.tokens.models[0].model, 'M2')
+  assert.equal(res.body.tokens.totals.total, 2)
 })
 
 test('POST /logs/rotate：把清理結果原樣回給設定頁', async () => {

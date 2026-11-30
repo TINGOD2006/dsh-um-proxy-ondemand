@@ -215,6 +215,7 @@ health 快取（例如 2 秒內跳過）能再省 0.3ms，但代理若剛好死�
 | `lib/process.js` | 找 listener／找代理行程／安全終止：只殺認得出是自己那支腳本的行程。 |
 | `lib/index.js` | 事件接線（`llm/stream`）、閒置計時器、唯讀狀態端點、啟動清理與關閉清理。 |
 | `lib/plugin-log.js` | 把外掛的 `warn()` 落地到 `~/.um-opencode/plugin.log`（本地時間戳），任何寫入失敗都吞掉——記錄不能影響請求。 |
+| `lib/usage.js` | 用量帳本：`pickTokens`（兼容三種 usage 欄位寫法）、`recordRequest`（總數／模型／日期三份彙總）、節流落盤的 `createUsageStore`、給設定頁的 `summarise`。 |
 | `lib/settings-api.js` | 設定頁的後端：`/um-proxy-ondemand/api` 底下的 `/status`、`/settings`、`/account`、`/api-key`、`/provider`，含憑證寫入（走 stdin，不經過命令列）、金鑰儲存，以及寫入 `um-genai` provider 後跑模型同步。 |
 | `lib/client.js` | 設定頁的前端 bundle（手寫的模組載入器格式，只依賴 `react`，沒有建置步驟）。 |
 | `test/ondemand_check.mjs` | 生命週期：冷啟動、沿用、停止、冪等、重複監聽。 |
@@ -229,6 +230,7 @@ health 快取（例如 2 秒內跳過）能再省 0.3ms，但代理若剛好死�
 | `scripts/um-renew.py` | 續期看門狗（獨立於代理）：每 5 分鐘檢查 JWT `exp`、**距上次成功續期的時間**和 gateway 是否真的接受 token，需要時自動跑 `login`、清掉殘留的登入 Chrome、先把登入瀏覽器放到隱藏桌面，並在續期後實測新 token。 |
 | `scripts/um_hidden_window.py` | 把登入用的 Chrome 開在私有的 Win32 桌面上（使用者看不到，但渲染與 DevTools 照常），並把它的 debug 埠發佈到 `browser-debug-port`；可 `--status`／`--ensure`／`--close`／`--probe`。 |
 | `scripts/um_logs.py` | 日誌輪替與健康判斷的唯一擁有者：8 MB 輪替、保留三份、數 24 小時內的續期失敗、寫 `log-health.json`；可 `--json`／`--clean`／`--check`。 |
+| `scripts/um-usage.py` | 掃 `proxy.log` 與三份輪替備份，按日統計 `/v1/` 請求與失敗，寫 `um-log-usage.json`。 |
 
 執行測試（前三支會實際啟停 8788 代理）：
 
@@ -707,6 +709,33 @@ python -B scripts\um_logs.py --check     # 有問題才 exit 1，適合塞進其
 `GET /logs` 回傳快照（沒有快照時回 `available: false`，不是 500），`POST /logs/rotate` 立刻跑一次清理。
 卡片每 30 秒更新一次（狀態卡是 5 秒），列出每個檔的大小／備份數／最後修改時間、上次成功續期、
 24 小時失敗次數，有問題時逐條列出，沒問題就寫「沒有發現問題」。
+
+## 用量統計
+
+設定頁多一張「用量」卡，回答「總共反代用掉多少」。它把兩種資料分開講，因為**起點不同**：
+
+| | 來源 | 起點 | 為什麼 |
+| --- | --- | --- | --- |
+| **token** | `llm/stream` 的 `usage` 區塊 | 外掛安裝後 | `proxy.log` 只有存取行，沒有 token；只有串流看得到 |
+| **請求次數** | `proxy.log`（含三份輪替備份） | 日誌還留著的範圍 | 存取行可以回填，實測可以追到 2026-09-27 |
+
+兩個檔各由一個行程寫，沒有跨行程鎖：
+
+- `~/.um-opencode/um-usage.json` — host 寫（`lib/usage.js`）。`totals` / `byModel` / `byDay` / 最近 50 筆。
+- `~/.um-opencode/um-log-usage.json` — 看門狗每 5 分鐘掃一次 `proxy.log` 寫的請求數。
+
+請求次數只算 `/v1/` 底下的路徑：`/health` 與 `/diagnostics` 是工具在問自己，算進去只會讓數字失真。
+
+```powershell
+python -B scripts\um-usage.py             # 掃一次，寫 um-log-usage.json
+python -B scripts\um-usage.py --json      # 只看結果，不寫檔
+```
+
+### 已知限制
+
+`usage` 區塊由 provider 決定要不要回報。如果上游不回報，token 這段會一直是 0——卡片會直說
+「provider 還沒回報 usage」，不會拿 0 假裝是「沒用量」。欄位名也做過兼容（`prompt_tokens`／
+`promptTokens`／`input_tokens` 三種都認），只有 `total_tokens` 的 provider 也會保留合計。
 
 ## 注意事項
 

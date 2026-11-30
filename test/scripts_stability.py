@@ -25,6 +25,7 @@ def load(name):
 
 renew, health, models = load("um-renew"), load("um-health"), load("um-models-sync")
 logs = load("um_logs")
+usage = load("um-usage")
 
 
 def jwt(payload):
