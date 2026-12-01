@@ -191,16 +191,29 @@ check('帳本寫入後讀得回來；壞檔回全新帳本', () => {
   assert.equal(readLedger(home, at).totals.requests, 0)
 })
 
-check('v1 帳本不遷移：口徑錯掉的總和不能當歷史', () => {
-  // v1 把含快取的 totalTokens 跟不含快取的 inputTokens 混在一起相加。
+check('v1 帳本就地修好：真實 prompt = total - completion，快取就是差額', () => {
+  // 這組是 2026-12-01 帳本的真實數字。v1 的 total 是對的（= totalTokens），
+  // prompt 少算了快取，所以那一段歷史可以精確還原，不必丟掉。
   fs.writeFileSync(
     usagePath(home),
-    JSON.stringify({ version: 1, totals: { requests: 230, prompt: 759775, completion: 111506, total: 118784881 } }),
+    JSON.stringify({
+      version: 1,
+      since: at,
+      totals: { requests: 230, prompt: 759775, completion: 111506, total: 118784881, failed: 0 },
+      byModel: { M: { requests: 230, prompt: 759775, completion: 111506, total: 118784881 } },
+      byDay: { '2026-12-01': { requests: 230, prompt: 759775, completion: 111506, total: 118784881 } },
+      recent: [{ at, model: 'M', prompt: 334162, completion: 807, total: 658553, ok: true }],
+    }),
   )
   const ledger = readLedger(home, at)
   assert.equal(ledger.version, 2)
-  assert.equal(ledger.totals.requests, 0)
-  assert.equal(ledger.totals.total, 0)
+  assert.equal(ledger.totals.prompt, 118784881 - 111506)
+  assert.equal(ledger.totals.completion, 111506)
+  assert.equal(ledger.totals.total, 118784881)
+  assert.equal(ledger.totals.cache, 118784881 - 111506 - 759775, '快取＝真實 prompt 減去 v1 記的 prompt')
+  assert.equal(ledger.byDay['2026-12-01'].cache, ledger.totals.cache)
+  assert.equal(ledger.recent[0].prompt, 658553 - 807)
+  assert.equal(ledger.recent[0].cache, 658553 - 807 - 334162)
 })
 
 check('readLogUsage 沒有檔案時回 available:false', () => {

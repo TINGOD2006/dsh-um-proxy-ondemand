@@ -748,8 +748,9 @@ DSH 給 `llm/stream` 的 `usage` **不是** OpenAI 形狀，是五桶：
 OpenAI 形狀（`prompt_tokens` 已含快取）也認，兩條路徑不會互相污染。
 
 > v1 帳本就是踩了這個坑：prompt 記成 `inputTokens`、total 記成 `totalTokens`，
-> 合計一度是 prompt + completion 的 136 倍。v2 起**不遷移 v1**，那組數字是錯的，
-> 留著只會讓錯誤看起來像歷史。請求次數另有 `proxy.log` 這份權威來源，不會跟著丟。
+> 卡片上三欄湊不起來（合計 118.8M，prompt 卻只有 0.76M）。因為
+> `total = input + output + cache`，所以 `真實 prompt = total - completion`
+> 可以精確導回來，v2 讀到 v1 時**就地修好**（`repairedFrom: 1`），不是丟掉。
 
 ### 已知限制
 
