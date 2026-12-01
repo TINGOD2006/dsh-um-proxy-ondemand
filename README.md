@@ -17,7 +17,7 @@ headless Chrome）。這個外掛把它改成 **按需喚醒 ＋ 閒置 15 分�
 | **Node.js 22 以上** | 宿主本身的需求；跑本 repo 的測試要 24（用到實驗性的 module mock）。 |
 | **Python 3.10 以上** | 建議 3.12。Windows 安裝時勾 **Add python.exe to PATH**，或稍後在設定頁直接填絕對路徑。 |
 
-> 外掛**不是**模型、不產生 token、不代理其他 provider。它管的只有一件事：那個本機代理行程的生死。代理本體是 UM 發放的 `um_opencode_setup.py`，本 repo 只附一份原封不動的副本（見 [`vendor/`](vendor/)）。
+> 外掛管理 UM GenAI 本機代理的啟停。代理本體源自 UM 發放的 `um_opencode_setup.py`，隨附的備用版本包含串流與連線修正（見 [`vendor/`](vendor/)）。
 
 ### 安裝指令
 
@@ -224,8 +224,8 @@ health 快取（例如 2 秒內跳過）能再省 0.3ms，但代理若剛好死�
 | `test/coldstart.mjs` | 冷啟動計時，供無視窗驗證使用。 |
 | `test/efficiency_unit.mjs` | 純單元測試（不寫檔、不起代理）：single-flight、輪詢排程、狀態檔節流、`healthDetail` 判定。 |
 | `test/paths_unit.mjs` | 純單元測試：家目錄與四個路徑的推導、Python 偵測順序、`defaultsOf` 不含作者機器的路徑、`resolveScript` 的「家目錄優先、`vendor/` 後備」順序。 |
-| `vendor/um_opencode_setup.py` | UM 校內發放的單檔工具（安裝器＋本機代理＋診斷），原封不動放進來當後備，讓乾淨的機器裝完就能跑。著作權屬原發放單位。 |
-| `vendor/README.md` | 那份副本的來源、載入順序、更新方式（含 sha256 前 16 碼 `1b4555a48a999254`）與授權說明。 |
+| `vendor/um_opencode_setup.py` | UM 校內發放的單檔工具（安裝器＋本機代理＋診斷），附上本專案的連線修正，供家目錄沒有腳本時使用。著作權屬原發放單位。 |
+| `vendor/README.md` | 副本的來源、載入順序、雜湊與授權說明。 |
 | `scripts/um-recover.ps1` | 反代自救腳本：診斷 401（上游 UM token 過期 vs `local-api-key` 不對），可 `-Fix` 自動重新登入。 |
 | `scripts/um-renew.py` | 續期看門狗（獨立於代理）：每 5 分鐘檢查 JWT `exp`、**距上次成功續期的時間**和 gateway 是否真的接受 token，需要時自動跑 `login`、清掉殘留的登入 Chrome、先把登入瀏覽器放到隱藏桌面，並在續期後實測新 token。 |
 | `scripts/um_hidden_window.py` | 把登入用的 Chrome 開在私有的 Win32 桌面上（使用者看不到，但渲染與 DevTools 照常），並把它的 debug 埠發佈到 `browser-debug-port`；可 `--status`／`--ensure`／`--close`／`--probe`。 |
@@ -356,7 +356,7 @@ UM 的 gateway 在自家模型後端連不上時，會回 **503**，body 是 Env
 
 代理的處理（`vendor/um_opencode_setup.py` 的 `ProxyHandler.upstream_with_retry()`）：
 
-1. 502／503／504 或連線例外 → 重試 3 次，退避 1s／3s／6s。
+1. 502／503／504 → 最多重試 3 次，退避 1s／3s／6s。聊天請求的傳輸例外只在建立 TCP/TLS 連線時重試，避免重送可能已受理的 POST。
 2. 重試前先跑一次 `probe_um_token()`（`GET /api/models`）判斷 token 是否真的被拒：
    - 回 `False`（401／403）→ 才呼叫 `renew_token_once()`，換 token 後立刻重試。
    - 回 `None`（網路錯誤或 5xx）→ **不重登**，只退避重試。
@@ -365,8 +365,7 @@ UM 的 gateway 在自家模型後端連不上時，會回 **503**，body 是 Env
 第 2 點是刻意的：UM 後端掛掉時盲目重登會變成登入風暴（每次重登都要開隱藏瀏覽器、可能觸發 Duo），
 而且那段時間登入本身也會失敗。所以「上游錯誤就重取 token」只在 probe 證明 token 被拒時才做。
 
-`GET /v1/models` 與 `POST /v1/chat/completions` 都走這條路徑；串流回應在開始串流前就決定要不要重試，
-所以不會出現「已經送出一半才重試」的情況。
+`GET /v1/models` 與 `POST /v1/chat/completions` 都走這條路徑。代理收到 SSE 資料就轉送，並在回應開始後發生上游錯誤時關閉該串流。
 
 ## token 到期自動續期（排程看門狗）
 
@@ -731,11 +730,37 @@ python -B scripts\um-usage.py             # 掃一次，寫 um-log-usage.json
 python -B scripts\um-usage.py --json      # 只看結果，不寫檔
 ```
 
+### token 是怎麼算的
+
+DSH 給 `llm/stream` 的 `usage` **不是** OpenAI 形狀，是五桶：
+
+```json
+{ "inputTokens": 334162, "outputTokens": 807,
+  "cacheReadTokens": 323584, "cacheWriteTokens": 0,
+  "reasoningTokens": 0, "totalTokens": 658553 }
+```
+
+關鍵差別：**`inputTokens` 只算沒命中快取的那段**，而 `totalTokens` 含快取。
+所以 `prompt = inputTokens + cacheReadTokens + cacheWriteTokens`，
+`total` 一律由 `prompt + completion` 自己算，**不採信 `totalTokens`**——
+拿它跟 prompt 相加會得到一個誰都對不上的數字。
+
+OpenAI 形狀（`prompt_tokens` 已含快取）也認，兩條路徑不會互相污染。
+
+> v1 帳本就是踩了這個坑：prompt 記成 `inputTokens`、total 記成 `totalTokens`，
+> 合計一度是 prompt + completion 的 136 倍。v2 起**不遷移 v1**，那組數字是錯的，
+> 留著只會讓錯誤看起來像歷史。請求次數另有 `proxy.log` 這份權威來源，不會跟著丟。
+
 ### 已知限制
 
+token 是**上游回報的帳**，不是我們自己數的：我們記下 provider 在 `usage` 區塊裡宣稱的數字，
+不重新分詞、也不估算。它與 DSH 帳單一致，但與「實際字元數 ÷ 3」之類的粗估不會一樣。
+
+還有一點：這本帳只算**經過 DSH 的 `llm/stream`** 的請求。直接打 `127.0.0.1:8788` 的工具
+（例如模型同步、其他 CLI）不會出現在 token 統計裡——它們只反映在 `proxy.log` 的請求次數。
+
 `usage` 區塊由 provider 決定要不要回報。如果上游不回報，token 這段會一直是 0——卡片會直說
-「provider 還沒回報 usage」，不會拿 0 假裝是「沒用量」。欄位名也做過兼容（`prompt_tokens`／
-`promptTokens`／`input_tokens` 三種都認），只有 `total_tokens` 的 provider 也會保留合計。
+「provider 還沒回報 usage」，不會拿 0 假裝是「沒用量」。
 
 ## 注意事項
 

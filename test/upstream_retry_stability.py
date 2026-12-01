@@ -23,10 +23,14 @@ class FakeResponse:
     def __init__(self, status):
         self.status = status
         self.drained = False
+        self.closed = False
 
     def read(self):
         self.drained = True
         return b"{}"
+
+    def close(self):
+        self.closed = True
 
 
 class FakeConnection:
@@ -44,6 +48,7 @@ class FakeHandler:
         self.outcomes = list(outcomes)
         self.calls = 0
         self.connections = []
+        self.responses = []
 
     def upstream(self, method, path, body=None):
         self.calls += 1
@@ -52,6 +57,7 @@ class FakeHandler:
             raise outcome
         connection, response = FakeConnection(), FakeResponse(outcome)
         self.connections.append(connection)
+        self.responses.append(response)
         return connection, response
 
 
@@ -88,6 +94,8 @@ class UpstreamRetry(unittest.TestCase):
     def test_failed_attempts_close_their_connection(self):
         handler, (connection, response), probe, renew, clock = self.run_retry([503, 200])
         self.assertTrue(handler.connections[0].closed)
+        self.assertTrue(handler.responses[0].closed)
+        self.assertFalse(handler.responses[0].drained)
         self.assertFalse(handler.connections[1].closed)
 
     def test_renews_only_when_the_probe_says_the_token_was_rejected(self):

@@ -40,44 +40,98 @@ const at = new Date(2026, 11, 1, 10, 0, 0).getTime()
 
 check('新帳本有固定的形狀', () => {
   const ledger = emptyLedger(at)
-  assert.equal(ledger.version, 1)
-  assert.deepEqual(ledger.totals, { requests: 0, prompt: 0, completion: 0, total: 0, failed: 0 })
+  assert.equal(ledger.version, 2)
+  assert.deepEqual(ledger.totals, { requests: 0, prompt: 0, completion: 0, total: 0, cache: 0, reasoning: 0, failed: 0 })
   assert.deepEqual(ledger.byModel, {})
   assert.deepEqual(ledger.byDay, {})
   assert.deepEqual(ledger.recent, [])
 })
 
-check('pickTokens 認得 snake_case、camelCase 與 input/output 寫法', () => {
-  assert.deepEqual(pickTokens({ prompt_tokens: 10, completion_tokens: 5 }), { prompt: 10, completion: 5, total: 15 })
-  assert.deepEqual(pickTokens({ promptTokens: 7, completionTokens: 3 }), { prompt: 7, completion: 3, total: 10 })
-  assert.deepEqual(pickTokens({ input_tokens: 4, output_tokens: 2 }), { prompt: 4, completion: 2, total: 6 })
+check('pickTokens 認得 OpenAI 形狀，prompt 已含快取就不再重複加', () => {
+  assert.deepEqual(pickTokens({ prompt_tokens: 10, completion_tokens: 5 }), {
+    prompt: 10,
+    completion: 5,
+    total: 15,
+    cache: 0,
+    reasoning: 0,
+  })
+  assert.deepEqual(pickTokens({ prompt_tokens: 17, total_tokens: 19, completion_tokens: 2 }), {
+    prompt: 17,
+    completion: 2,
+    total: 19,
+    cache: 0,
+    reasoning: 0,
+  })
 })
 
-check('pickTokens 只有 total 時保留 total，不假裝拆得開', () => {
-  const tokens = pickTokens({ total_tokens: 42 })
-  assert.equal(tokens.prompt, 0)
-  assert.equal(tokens.completion, 0)
-  assert.equal(tokens.total, 42)
+check('pickTokens 對 DSH 五桶：inputTokens 不含快取，prompt 要加回來', () => {
+  // 這一組是 2026-12-01 生產帳本裡的真實數字：input 334,162 + output 807 +
+  // cacheRead 323,584 = totalTokens 658,553。舊版把 prompt 記成 334,162、
+  // total 記成 658,553，兩個口徑相加才會出現「合計大一倍」。
+  const tokens = pickTokens({
+    inputTokens: 334162,
+    outputTokens: 807,
+    cacheReadTokens: 323584,
+    cacheWriteTokens: 0,
+    reasoningTokens: 0,
+    totalTokens: 658553,
+  })
+  assert.equal(tokens.prompt, 657746)
+  assert.equal(tokens.completion, 807)
+  assert.equal(tokens.total, 658553)
+  assert.equal(tokens.cache, 323584)
+})
+
+check('pickTokens 把 cacheWrite 也算進 prompt', () => {
+  const tokens = pickTokens({ inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 90 })
+  assert.equal(tokens.prompt, 100)
+  assert.equal(tokens.total, 105)
+})
+
+check('pickTokens 不再採信 totalTokens：合計一律由 prompt + completion 自己算', () => {
+  // 只有 total 的物件沒有可信的拆法，寧可回 0 讓卡片直說，也不要瞎掰一半。
+  assert.deepEqual(pickTokens({ total_tokens: 42 }), { prompt: 0, completion: 0, total: 0, cache: 0, reasoning: 0 })
 })
 
 check('pickTokens 對缺欄位、非有限值、負數一律回 0', () => {
-  assert.deepEqual(pickTokens(null), { prompt: 0, completion: 0, total: 0 })
-  assert.deepEqual(pickTokens({ prompt_tokens: NaN, completion_tokens: Infinity }), { prompt: 0, completion: 0, total: 0 })
-  assert.deepEqual(pickTokens({ prompt_tokens: -5, completion_tokens: '9' }), { prompt: 0, completion: 0, total: 0 })
+  assert.deepEqual(pickTokens(null), { prompt: 0, completion: 0, total: 0, cache: 0, reasoning: 0 })
+  assert.deepEqual(pickTokens({ prompt_tokens: NaN, completion_tokens: Infinity }), {
+    prompt: 0,
+    completion: 0,
+    total: 0,
+    cache: 0,
+    reasoning: 0,
+  })
+  assert.deepEqual(pickTokens({ prompt_tokens: -5, completion_tokens: '9' }), {
+    prompt: 0,
+    completion: 0,
+    total: 0,
+    cache: 0,
+    reasoning: 0,
+  })
 })
 
 check('recordRequest 累加總數、模型與日期，且不改動輸入', () => {
   const base = emptyLedger(at)
-  const next = recordRequest(base, { at, model: 'M', prompt: 10, completion: 5, total: 15, ok: true }, at)
+  // entry.total 是攻擊性輸入：合計只能由 prompt + completion 算出來。
+  const next = recordRequest(base, { at, model: 'M', prompt: 10, completion: 5, total: 999, cache: 7, ok: true }, at)
   assert.equal(base.totals.requests, 0, '原帳本不能被改')
   assert.equal(next.totals.requests, 1)
   assert.equal(next.totals.prompt, 10)
   assert.equal(next.totals.completion, 5)
-  assert.equal(next.totals.total, 15)
+  assert.equal(next.totals.total, 15, 'total 必須是 prompt + completion，不是傳進來的值')
+  assert.equal(next.totals.cache, 7)
   assert.equal(next.byModel.M.requests, 1)
   assert.equal(next.byDay[dayKey(at)].total, 15)
   assert.equal(next.recent.length, 1)
   assert.equal(next.recent[0].model, 'M')
+})
+
+check('recordRequest 累加時 failed 不會變成 NaN', () => {
+  let ledger = recordRequest(emptyLedger(at), { at, model: 'M', prompt: 1, completion: 1 }, at)
+  ledger = recordRequest(ledger, { at, model: 'M', prompt: 1, completion: 1, ok: false }, at)
+  assert.equal(ledger.totals.failed, 1)
+  assert.equal(ledger.totals.requests, 2)
 })
 
 check('recordRequest 把失敗記進 failed，並把沒有模型的請求記成 unknown', () => {
@@ -127,13 +181,26 @@ check('responseModelOf 只從 replayState.response.responseModel 取字串', () 
 })
 
 check('帳本寫入後讀得回來；壞檔回全新帳本', () => {
-  const ledger = recordRequest(emptyLedger(at), { at, model: 'M', prompt: 3, completion: 1 }, at)
+  const ledger = recordRequest(emptyLedger(at), { at, model: 'M', prompt: 3, completion: 1, cache: 2 }, at)
   assert.equal(writeLedger(home, ledger), true)
   const loaded = readLedger(home, at)
   assert.equal(loaded.totals.requests, 1)
   assert.equal(loaded.byModel.M.total, 4)
+  assert.equal(loaded.byModel.M.cache, 2)
   fs.writeFileSync(usagePath(home), '{not json')
   assert.equal(readLedger(home, at).totals.requests, 0)
+})
+
+check('v1 帳本不遷移：口徑錯掉的總和不能當歷史', () => {
+  // v1 把含快取的 totalTokens 跟不含快取的 inputTokens 混在一起相加。
+  fs.writeFileSync(
+    usagePath(home),
+    JSON.stringify({ version: 1, totals: { requests: 230, prompt: 759775, completion: 111506, total: 118784881 } }),
+  )
+  const ledger = readLedger(home, at)
+  assert.equal(ledger.version, 2)
+  assert.equal(ledger.totals.requests, 0)
+  assert.equal(ledger.totals.total, 0)
 })
 
 check('readLogUsage 沒有檔案時回 available:false', () => {

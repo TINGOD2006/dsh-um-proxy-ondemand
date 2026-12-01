@@ -1,6 +1,8 @@
 """Isolated lifecycle fixture: no credentials, browser, logs, or gateway access."""
 import argparse
 import json
+import os
+from pathlib import Path
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -12,7 +14,9 @@ args, _ = parser.parse_known_args()
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        self.send_response(200)
+        unhealthy_pid = Path(args.log_file + ".unhealthy")
+        unhealthy = args.log_file and unhealthy_pid.is_file() and unhealthy_pid.read_text() == str(os.getpid())
+        self.send_response(503 if unhealthy else 200)
         self.end_headers()
         try:
             if "stall" in args.log_file:

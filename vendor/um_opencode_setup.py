@@ -17,6 +17,7 @@ import argparse
 import atexit
 import base64
 import datetime as dt
+from functools import cache
 import hashlib
 import http.client
 import json
@@ -2330,12 +2331,40 @@ def openai_json_to_sse(payload: dict[str, Any]) -> bytes:
     return "".join(encoded).encode()
 
 
+class UpstreamConnectError(OSError):
+    """The TCP or TLS connection failed before a request was sent."""
+
+
+@cache
+def upstream_tls_context() -> ssl.SSLContext:
+    return ssl.create_default_context()
+
+
 class ProxyHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "UMOpenCodeProxy/1.2"
 
+    def handle_one_request(self) -> None:
+        self._response_started = False
+        try:
+            super().handle_one_request()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+
     def log_message(self, fmt: str, *args: object) -> None:
         sys.stderr.write(f"[{self.log_date_time_string()}] {self.client_address[0]} {fmt % args}\n")
+
+    def send_response(self, code: int, message: str | None = None) -> None:
+        self._response_started = True
+        super().send_response(code, message)
+
+    def fail_upstream(self, exc: Exception) -> None:
+        self.log_message("upstream failed: %s: %s", type(exc).__name__, exc)
+        if self._response_started:
+            self.close_connection = True
+            return
+        self.json_response(502, {"error": {"message": f"Upstream request failed: {exc}"}})
+
 
     def json_response(self, status_code: int, payload: Any) -> None:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
@@ -2344,6 +2373,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Access-Control-Allow-Origin", "*")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -2361,12 +2392,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if supplied.lower().startswith("bearer "):
             supplied = supplied[7:].strip()
         expected = read_secret(LOCAL_KEY_FILE, "local API key")
-        return secrets.compare_digest(supplied, expected)
+        return secrets.compare_digest(supplied.encode(), expected.encode())
 
     def upstream(self, method: str, path: str, body: bytes | None = None):
         token = read_secret(TOKEN_FILE, "UM login token")
         connection = http.client.HTTPSConnection(
-            "chat.genai.um.edu.mo", 443, timeout=600, context=ssl.create_default_context()
+            "chat.genai.um.edu.mo", 443, timeout=10, context=upstream_tls_context()
         )
         headers = {
             "Accept": "application/json, text/event-stream",
@@ -2374,24 +2405,32 @@ class ProxyHandler(BaseHTTPRequestHandler):
             "Content-Type": "application/json",
             "User-Agent": self.server_version,
         }
-        connection.request(method, path, body=body, headers=headers)
-        return connection, connection.getresponse()
+        try:
+            try:
+                connection.connect()
+            except (OSError, http.client.HTTPException) as exc:
+                raise UpstreamConnectError(str(exc)) from exc
+            # A slow model can take much longer to answer than TCP/TLS needs to connect.
+            connection.sock.settimeout(600)
+            connection.request(method, path, body=body, headers=headers)
+            return connection, connection.getresponse()
+        except (OSError, http.client.HTTPException):
+            connection.close()
+            raise
 
     def upstream_with_retry(self, method: str, path: str, body: bytes | None = None):
         """Send one upstream request, retrying the gateway's transient failures.
 
-        A 502/503/504 from the UM gateway means its own model backend is
-        unreachable, not that the token is bad, so the retry only renews the
-        token when a probe proves the gateway rejected it. Renewing on every
-        5xx would turn a UM outage into a login storm.
+        A 502/503/504 is retryable. Token renewal requires a confirmed
+        rejection. Transport errors on POST are retryable only before sending.
         """
         delays = UPSTREAM_RETRY_DELAYS
         checked = False
         for attempt in range(len(delays) + 1):
             try:
                 connection, response = self.upstream(method, path, body)
-            except (OSError, http.client.HTTPException):
-                if attempt >= len(delays):
+            except (OSError, http.client.HTTPException) as exc:
+                if attempt >= len(delays) or (method == "POST" and not isinstance(exc, UpstreamConnectError)):
                     raise
                 time.sleep(delays[attempt])
                 continue
@@ -2399,10 +2438,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 return connection, response
             if attempt >= len(delays):
                 return connection, response
-            try:
-                response.read()
-            except (OSError, http.client.HTTPException):
-                pass
+            response.close()
             connection.close()
             if not checked:
                 checked = True
@@ -2444,7 +2480,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
         except (OSError, http.client.HTTPException) as exc:
-            self.json_response(502, {"error": {"message": f"Upstream request failed: {exc}"}})
+            self.fail_upstream(exc)
         finally:
             if connection:
                 connection.close()
@@ -2452,20 +2488,28 @@ class ProxyHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         path = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
         if path != "/v1/chat/completions":
+            self.close_connection = True
             self.json_response(404, {"error": {"message": f"Unsupported route: {path}"}})
             return
         if not self.local_authorized():
+            self.close_connection = True
             self.json_response(401, {"error": {"message": "Invalid local API key"}})
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
+            self.close_connection = True
             self.json_response(400, {"error": {"message": "Invalid Content-Length"}})
             return
         if length <= 0 or length > 32 * 1024 * 1024:
+            self.close_connection = True
             self.json_response(413, {"error": {"message": "Body is empty or too large"}})
             return
         body = self.rfile.read(length)
+        if len(body) != length:
+            self.close_connection = True
+            self.json_response(400, {"error": {"message": "Request body was truncated"}})
+            return
         try:
             payload = json.loads(body)
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -2489,10 +2533,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             if response.status in (401, 403):
                 # The UM session expired while the proxy was running: renew once and
                 # retry, so an expiry the watchdog has not seen yet stays invisible.
-                try:
-                    response.read()
-                except OSError:
-                    pass
+                response.close()
                 connection.close()
                 if renew_token_once():
                     connection, response = self.upstream(
@@ -2550,16 +2591,15 @@ class ProxyHandler(BaseHTTPRequestHandler):
             self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
             self.close_connection = True
-            while True:
-                chunk = response.read(64 * 1024)
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
-                self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError):
-            self.log_message("client disconnected during stream")
+            while chunk := response.read1(16 * 1024):
+                try:
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    self.log_message("client disconnected during stream")
+                    return
         except (OSError, http.client.HTTPException) as exc:
-            self.json_response(502, {"error": {"message": f"Upstream request failed: {exc}"}})
+            self.fail_upstream(exc)
         finally:
             if connection:
                 connection.close()

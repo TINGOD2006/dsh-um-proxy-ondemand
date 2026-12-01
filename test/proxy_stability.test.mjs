@@ -137,8 +137,50 @@ test('startup timeout cleans its own stalled process before the single retry', {
   } finally { await stopProxy(cfg); fs.rmSync(dir, { recursive: true, force: true }) }
 })
 
+test('adopted proxy reuses a single TCP connection across repeated health checks', async () => {
+  let probes = 0
+  const sockets = new Set()
+  const server = http.createServer((req, res) => {
+    probes += 1
+    sockets.add(req.socket)
+    res.end('{"service":"um-opencode-proxy"}')
+  })
+  const port = await listen(server)
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-keepalive-'))
+  const cfg = { port, stateFile: path.join(dir, 'state.json') }
+  try {
+    for (let i = 0; i < 4; i++) {
+      const result = await ensureProxy(cfg)
+      assert.equal(result.pid, process.pid)
+      assert.equal(result.started, false)
+    }
+    assert.equal(probes, 4)
+    assert.equal(sockets.size, 1)
+  } finally { clearState(cfg.stateFile); await close(server); fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
+test('an unhealthy owned proxy is only replaced when recovery is permitted', { timeout: 30000 }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-recover-'))
+  const cfg = { port: await freePort(), python, script: fixture, logFile: path.join(dir, 'proxy.log'),
+    stateFile: path.join(dir, 'state.json'), startupTimeoutMs: 3000 }
+  try {
+    const first = await ensureProxy(cfg)
+    fs.writeFileSync(cfg.logFile + '.unhealthy', String(first.pid))
+    await assert.rejects(ensureProxy(cfg, { canRecover: () => false }), /refusing to start/)
+    assert.deepEqual(await listenerPids(cfg.port), [first.pid])
+    const recovered = await ensureProxy(cfg, { canRecover: () => true })
+    assert.equal(recovered.started, true)
+    assert.notEqual(recovered.pid, first.pid)
+    assert.deepEqual(await listenerPids(cfg.port), [recovered.pid])
+  } finally { await stopProxy(cfg); fs.rmSync(dir, { recursive: true, force: true }) }
+})
+
 test('foreign listener survives stop even with a forged service label and stale state PID', { timeout: 15000 }, async () => {
-  const server = http.createServer((req,res) => res.end('{"service":"um-opencode-proxy"}'))
+  let healthy = true
+  const server = http.createServer((req, res) => {
+    res.statusCode = healthy ? 200 : 503
+    res.end('{"service":"um-opencode-proxy"}')
+  })
   const port = await listen(server)
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-foreign-'))
   const cfg = { port, stateFile: path.join(dir,'state.json') }
@@ -150,5 +192,8 @@ test('foreign listener survives stop even with a forged service label and stale 
     // Healthy adoption is allowed, but cannot grant authority to kill a foreign process.
     assert.equal((await ensureProxy(cfg)).started, false)
     assert.equal((await stopProxy(cfg)).stopped, false)
+    healthy = false
+    await assert.rejects(ensureProxy(cfg, { canRecover: () => true }), /refusing to start/)
+    assert.deepEqual(await listenerPids(port), [process.pid])
   } finally { clearState(cfg.stateFile); await close(server); fs.rmSync(dir, { recursive: true, force: true }) }
 })
