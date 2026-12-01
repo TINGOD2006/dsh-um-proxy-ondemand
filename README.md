@@ -745,6 +745,11 @@ DSH 給 `llm/stream` 的 `usage` **不是** OpenAI 形狀，是五桶：
 `total` 一律由 `prompt + completion` 自己算，**不採信 `totalTokens`**——
 拿它跟 prompt 相加會得到一個誰都對不上的數字。
 
+這不是我們的發明：DSH 自己的 harness 就是這樣定義的
+（`knownPrompt = inputTokens + cacheReadTokens + cacheWriteTokens`，
+`uncachedInputTokens` 更是直接寫在型別名裡）。換句話說，這張卡上的
+「Prompt tokens」與上游 `prompt_tokens`、與 DSH 帳單是**同一個口徑**。
+
 OpenAI 形狀（`prompt_tokens` 已含快取）也認，兩條路徑不會互相污染。
 
 > v1 帳本就是踩了這個坑：prompt 記成 `inputTokens`、total 記成 `totalTokens`，
