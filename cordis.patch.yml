@@ -1,6 +1,8 @@
 # 讓本機 UM 代理（127.0.0.1:8788）長期可用。
 # alwaysOn: true → 宿主啟動時主動喚醒、永不閒置關閉、宿主關閉也不會把代理一起帶走；
 # 代理真的掛掉時由看門狗 scripts/um-renew.py（排程每 5 分鐘）補位。
+# manageSchedules: true → 啟動時在背景確保 UMGenAIProxy-Renew／UMGenAIProxy-Models
+# 兩個目前使用者的排程存在（只維護有 marker 的排程，不覆寫手動建立者）。
 # 代理的啟動/停止邏輯在 lib/proxy.js；事件接線在 lib/index.js。
 #
 # 這裡刻意只放「每台機器都一樣」的值。python / script / logFile / stateFile
@@ -16,3 +18,4 @@
       config:
         port: 8788
         alwaysOn: true
+        manageSchedules: true

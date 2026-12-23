@@ -13,9 +13,16 @@ const usageHome = fs.mkdtempSync(path.join(os.tmpdir(), 'um-plugin-usage-'))
 process.env.UM_OPENCODE_HOME = usageHome
 
 let healthImpl, ensureImpl, stopImpl, stateImpl
+let scheduleEnsureCalls = []
+let scheduleEnsureImpl = async () => ({ ok: true, state: 'ok', tasks: [] })
 // 警告會落地到 ~/.um-opencode/plugin.log；測試不能污染真的那份。
 const logged = []
 mock.module('../lib/plugin-log.js', { exports: { pluginLog: (...args) => logged.push(args) } })
+mock.module('../lib/schedules.js', { exports: {
+  ensureSchedules: (...args) => { scheduleEnsureCalls.push(args); return scheduleEnsureImpl(...args) },
+  removeSchedules: async () => ({ ok: true, state: 'ok', tasks: [] }),
+  readScheduleStatus: () => null,
+} })
 mock.module('../lib/proxy.js', { exports: {
   ...realProxy,
   health: (...args) => healthImpl(...args),
@@ -41,7 +48,180 @@ function reset() {
   ensureImpl = async () => ({ ok: true, started: false, pid: 1 })
   stopImpl = async () => ({ ok: true, stopped: true, pid: 1 })
   stateImpl = () => null
+  scheduleEnsureCalls = []
+  scheduleEnsureImpl = async () => ({ ok: true, state: 'ok', tasks: [] })
 }
+
+test('cancelling one DSH waiter immediately releases it and does not cancel the shared wake', async () => {
+  reset()
+  const finish = deferred()
+  ensureImpl = () => finish.promise
+  const plugin = setup()
+  const controller = new AbortController()
+  const chunks = []
+  const consume = (signal, next) => (async () => {
+    for await (const chunk of plugin.stream(next, { provider: 'um-genai', signal })) chunks.push(chunk)
+  })()
+  let cancelledNext = false
+  const cancelled = consume(controller.signal, async function* () { cancelledNext = true })
+  const survivor = consume(undefined, async function* () { yield 'survived' })
+  await tick()
+  controller.abort()
+  await cancelled
+  assert.equal(cancelledNext, false)
+  assert.equal(chunks[0].reason.kind, 'aborted')
+  finish.resolve({ ok: true, started: false })
+  await survivor
+  assert.deepEqual(chunks.slice(1), ['survived'])
+  await plugin.dispose()
+})
+
+test('manageSchedules runs schedule ensure once in the background; default applies stay isolated', async () => {
+  reset()
+  const isolated = setup({ alwaysOn: false })
+  await tick(); await tick()
+  assert.equal(scheduleEnsureCalls.length, 0)
+  await isolated.dispose()
+
+  reset()
+  const managed = setup({ alwaysOn: false, manageSchedules: true })
+  await tick(); await tick()
+  assert.equal(scheduleEnsureCalls.length, 1)
+  assert.equal(scheduleEnsureCalls[0][0].python !== undefined, true)
+  assert.equal(scheduleEnsureCalls[0][0].home, usageHome)
+  await managed.dispose()
+})
+
+test('alwaysOn in-host watchdog restarts an unhealthy proxy on its interval', async t => {
+  reset()
+  t.mock.timers.enable({ apis: ['setInterval'] })
+  let wakes = 0
+  healthImpl = async () => false
+  ensureImpl = async () => {
+    wakes += 1
+    return { ok: true, started: wakes > 1, pid: wakes }
+  }
+  const plugin = setup({ alwaysOn: true, watchIntervalMs: 1000 })
+  await tick(); await tick()
+  assert.equal(wakes, 1)
+  t.mock.timers.tick(1000)
+  await tick(); await tick(); await tick()
+  assert.equal(wakes, 2)
+  const status = await plugin.status()
+  assert.equal(status.stats.watchdogRestarts, 1)
+  await plugin.dispose()
+})
+
+test('finish failure is recorded and carries the token-renewal retry delay', async () => {
+  reset()
+  const plugin = setup({ alwaysOn: true })
+  const before = readLedger(usageHome).totals
+  const iterator = plugin.stream(async function* () {
+    yield { type: 'usage', usage: { outputTokens: 2 } }
+    yield { type: 'finish', reason: { kind: 'error', failure: { code: 'SERVER', message: '[um_session_renewing]' } } }
+  })
+  await iterator.next()
+  const finish = (await iterator.next()).value
+  assert.equal(finish.reason.failure.code, 'UM_SESSION_RENEWING')
+  assert.equal(finish.reason.failure.providerRetryAfterMs, 3000)
+  await iterator.next()
+  await plugin.dispose()
+  const after = readLedger(usageHome).totals
+  assert.equal(after.failed, before.failed + 1)
+  assert.equal(after.completion, before.completion + 2)
+})
+
+test('stream cut before any output is retryable; gateway 503 keeps its own retry outcome', async () => {
+  reset()
+  const plugin = setup({ alwaysOn: true })
+  const run = async (code, message) => {
+    const iterator = plugin.stream(async function* () {
+      yield { type: 'finish', reason: { kind: 'error', failure: { code, message } } }
+    })
+    const result = (await iterator.next()).value
+    await iterator.next()
+    return result.reason.failure
+  }
+  try {
+    const interrupted = await run('TRANSPORT', 'Stream ended without finish_reason')
+    assert.equal(interrupted.code, 'UM_UPSTREAM_UNREACHABLE')
+    assert.equal(interrupted.providerRetryAfterMs, 3000)
+    assert.match(interrupted.message, /輸出任何內容前中斷/)
+    const unavailable = await run('SERVER', '503 no healthy upstream')
+    assert.equal(unavailable.status, 503)
+    assert.equal(unavailable.code, 'UM_BACKEND_UNAVAILABLE')
+    assert.equal(unavailable.providerRetryAfterMs, 3000)
+    assert.match(unavailable.message, /後端暫時無可用節點/)
+  } finally {
+    await plugin.dispose()
+  }
+})
+
+test('any failure after visible output is non-retryable even for transient codes', async () => {
+  reset()
+  const plugin = setup({ alwaysOn: true, watchIntervalMs: 600000 })
+  const run = async (prefix, failure) => {
+    const iterator = plugin.stream(async function* () {
+      for (const chunk of prefix) yield chunk
+      yield { type: 'finish', reason: { kind: 'error', failure } }
+    })
+    let result
+    for await (const chunk of iterator) result = chunk
+    return result.reason.failure
+  }
+  try {
+    for (const failure of [
+      { code: 'SERVER', message: 'stream broke' },
+      { code: 'RATE_LIMIT', message: 'rate limited', providerRetryAfterMs: 30000 },
+      { code: 'STREAM_CLOSED', message: 'stream closed' },
+    ]) {
+      const result = await run([{ type: 'block-start', index: 0, blockType: 'text' }, { type: 'text-delta', index: 0, text: 'partial' }], failure)
+      assert.equal(result.code, 'UM_REQUEST_OUTCOME_UNKNOWN')
+    }
+    // A block-start or empty delta did not produce visible output; only
+    // explicitly classified pre-execution failures are retryable.
+    const rate = await run([{ type: 'block-start', index: 0, blockType: 'text' }, { type: 'text-delta', index: 0, text: '' }],
+      { code: 'RATE_LIMIT', message: 'slow down', providerRetryAfterMs: 12000 })
+    assert.equal(rate.code, 'RATE_LIMIT')
+    assert.equal(rate.providerRetryAfterMs, 12000)
+  } finally {
+    await plugin.dispose()
+  }
+})
+
+test('zero-output stream drops and not-dispatched 502 retry; output stays outcome-unknown', async () => {
+  reset()
+  const plugin = setup({ alwaysOn: true, watchIntervalMs: 600000 })
+  const run = async (message, prefix = []) => {
+    const iterator = plugin.stream(async function* () {
+      for (const chunk of prefix) yield chunk
+      yield { type: 'finish', reason: { kind: 'error', failure: { code: 'SERVER', status: 502, message } } }
+    })
+    let value
+    for await (const chunk of iterator) value = chunk
+    return value.reason.failure
+  }
+  try {
+    const safe = await run('[um_request_not_dispatched] Upstream request failed before dispatch: connect refused')
+    assert.equal(safe.code, 'UM_UPSTREAM_UNREACHABLE')
+    assert.equal(safe.providerRetryAfterMs, 3000)
+    const ambiguous = await run('502 Upstream request failed: gateway said bad gateway')
+    assert.equal(ambiguous.code, 'SERVER')
+    const unknown = await run('[um_request_outcome_unknown] UM interrupted the request after dispatch.')
+    assert.equal(unknown.code, 'UM_UPSTREAM_UNREACHABLE')
+    assert.equal(unknown.providerRetryAfterMs, 3000)
+    const afterBlockStart = await run('Stream ended without finish_reason', [
+      { type: 'block-start', index: 0, blockType: 'reasoning' },
+    ])
+    assert.equal(afterBlockStart.code, 'UM_UPSTREAM_UNREACHABLE')
+    const afterOutput = await run('[um_request_outcome_unknown] UM interrupted the request after dispatch.', [
+      { type: 'reasoning-delta', index: 0, text: 'partial reasoning' },
+    ])
+    assert.equal(afterOutput.code, 'UM_REQUEST_OUTCOME_UNKNOWN')
+  } finally {
+    await plugin.dispose()
+  }
+})
 
 test('startup cleanup yields to a new request and cannot stop its active stream', async () => {
   reset()
@@ -139,7 +319,7 @@ test('a warning is also written to the plugin log, not just the console', async 
 
 test('串流的 usage 與回傳模型會被記進用量帳本', async () => {
   reset()
-  const before = readLedger(usageHome).totals.requests
+  const before = readLedger(usageHome).totals
   const plugin = setup()
   const chunks = [
     { type: 'text', text: 'hi' },
@@ -150,10 +330,10 @@ test('串流的 usage 與回傳模型會被記進用量帳本', async () => {
   await plugin.dispose()
 
   const ledger = readLedger(usageHome)
-  assert.equal(ledger.totals.requests, before + 1)
-  assert.equal(ledger.totals.prompt, 10)
-  assert.equal(ledger.totals.completion, 5)
-  assert.equal(ledger.totals.total, 15)
+  assert.equal(ledger.totals.requests, before.requests + 1)
+  assert.equal(ledger.totals.prompt, before.prompt + 10)
+  assert.equal(ledger.totals.completion, before.completion + 5)
+  assert.equal(ledger.totals.total, before.total + 15)
   assert.equal(ledger.byModel['DeepSeek-V4.1-Flash'].total, 15)
 })
 

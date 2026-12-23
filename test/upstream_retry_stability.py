@@ -1,4 +1,9 @@
-"""Offline regressions for the proxy's upstream retry; no network is touched."""
+"""Offline regressions for the proxy's upstream retry; no network is touched.
+
+upstream_with_retry is only for callers that do not own retries (model lookups
+and non-DSH clients). DSH chat POSTs carry X-UM-Retry-Owner: dsh and skip this
+loop, so retries are never multiplied by both layers.
+"""
 import importlib.util
 from pathlib import Path
 import unittest
@@ -50,6 +55,9 @@ class FakeHandler:
         self.connections = []
         self.responses = []
 
+    def log_message(self, *_):
+        pass
+
     def upstream(self, method, path, body=None):
         self.calls += 1
         outcome = self.outcomes.pop(0)
@@ -62,78 +70,74 @@ class FakeHandler:
 
 
 class UpstreamRetry(unittest.TestCase):
-    def run_retry(self, outcomes, probe=None, renew=None):
+    def run_retry(self, outcomes, method="GET", attempts=None):
         handler = FakeHandler(outcomes)
-        probe = probe if probe is not None else (lambda token: None)
-        renew = renew if renew is not None else (lambda: True)
-        with patch.object(setup, "time") as clock, patch.object(
-            setup, "probe_um_token", side_effect=probe
-        ) as probe_mock, patch.object(
-            setup, "renew_token_once", side_effect=renew
-        ) as renew_mock, patch.object(
-            setup, "current_token", return_value="token"
-        ):
-            result = setup.ProxyHandler.upstream_with_retry(handler, "GET", "/api/models")
-        return handler, result, probe_mock, renew_mock, clock
+        with patch.object(setup, "PROXY_STATS", {
+            "requests": 0, "upstreamFailures": 0, "upstreamRetries": 0,
+            "lastUpstreamError": None, "lastUpstreamErrorAt": None,
+        }), patch.object(setup.time, "sleep") as sleep:
+            result = setup.ProxyHandler.upstream_with_retry(
+                handler, method, "/api/models", attempts=attempts
+            )
+        return handler, result, sleep
 
     def test_a_healthy_response_is_not_retried(self):
-        handler, (connection, response), probe, renew, clock = self.run_retry([200])
+        handler, (connection, response), sleep = self.run_retry([200])
         self.assertEqual(response.status, 200)
         self.assertEqual(handler.calls, 1)
-        probe.assert_not_called()
-        renew.assert_not_called()
-        clock.sleep.assert_not_called()
+        sleep.assert_not_called()
+        self.assertFalse(connection.closed)
 
-    def test_retries_a_transient_503(self):
-        handler, (connection, response), probe, renew, clock = self.run_retry([503, 200])
-        self.assertEqual(response.status, 200)
-        self.assertEqual(handler.calls, 2)
-        self.assertEqual(clock.sleep.call_count, 1)
-        renew.assert_not_called()
-
-    def test_failed_attempts_close_their_connection(self):
-        handler, (connection, response), probe, renew, clock = self.run_retry([503, 200])
-        self.assertTrue(handler.connections[0].closed)
-        self.assertTrue(handler.responses[0].closed)
-        self.assertFalse(handler.responses[0].drained)
-        self.assertFalse(handler.connections[1].closed)
-
-    def test_renews_only_when_the_probe_says_the_token_was_rejected(self):
-        handler, (connection, response), probe, renew, clock = self.run_retry(
-            [503, 200], probe=lambda token: False
-        )
-        self.assertEqual(response.status, 200)
-        renew.assert_called_once()
-
-    def test_an_outage_does_not_renew_the_token(self):
-        handler, (connection, response), probe, renew, clock = self.run_retry(
-            [503, 503, 503, 503], probe=lambda token: None
-        )
+    def test_retries_a_transient_503_with_bounded_backoff(self):
+        handler, (connection, response), sleep = self.run_retry([503, 503, 503, 503])
         self.assertEqual(response.status, 503)
         self.assertEqual(handler.calls, 4)
-        renew.assert_not_called()
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1.0, 3.0, 6.0])
+        for failed in (handler.connections[:3], handler.responses[:3]):
+            for item in failed:
+                self.assertTrue(item.closed)
+        self.assertFalse(handler.responses[-1].closed)
+        self.assertFalse(handler.responses[-1].drained)
 
-    def test_the_probe_runs_at_most_once(self):
-        handler, (connection, response), probe, renew, clock = self.run_retry(
-            [503, 503, 503, 503], probe=lambda token: None
-        )
-        self.assertEqual(probe.call_count, 1)
+    def test_a_503_can_recover(self):
+        handler, (connection, response), sleep = self.run_retry([503, 200])
+        self.assertEqual(response.status, 200)
+        self.assertEqual(handler.calls, 2)
+        self.assertTrue(handler.connections[0].closed)
+        self.assertFalse(handler.connections[1].closed)
+        self.assertEqual(sleep.call_count, 1)
+
+    def test_502_and_504_are_retried_too(self):
+        handler, (_, response), sleep = self.run_retry([502, 504, 200])
+        self.assertEqual(response.status, 200)
+        self.assertEqual(handler.calls, 3)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [1.0, 3.0])
 
     def test_connection_errors_are_retried_then_raised(self):
         with self.assertRaises(OSError):
             self.run_retry([OSError("boom")] * 4)
 
     def test_a_connection_error_can_recover(self):
-        handler, (connection, response), probe, renew, clock = self.run_retry(
-            [OSError("boom"), 200]
+        handler, (_, response), sleep = self.run_retry([OSError("boom"), 200])
+        self.assertEqual(response.status, 200)
+        self.assertEqual(handler.calls, 2)
+
+    def test_post_transport_error_after_dispatch_is_not_replayed(self):
+        with self.assertRaises(OSError):
+            self.run_retry([OSError("connection reset after send")], method="POST")
+
+    def test_post_connect_error_before_dispatch_may_be_retried(self):
+        handler, (_, response), sleep = self.run_retry(
+            [setup.UpstreamConnectError("tls connect failed"), 200], method="POST"
         )
         self.assertEqual(response.status, 200)
         self.assertEqual(handler.calls, 2)
 
-    def test_504_and_502_are_retried_too(self):
-        handler, (connection, response), probe, renew, clock = self.run_retry([502, 504, 200])
-        self.assertEqual(response.status, 200)
-        self.assertEqual(handler.calls, 3)
+    def test_attempts_one_is_a_single_diagnostic_probe(self):
+        handler, (_, response), sleep = self.run_retry([503, 200], attempts=1)
+        self.assertEqual(response.status, 503)
+        self.assertEqual(handler.calls, 1)
+        sleep.assert_not_called()
 
 
 if __name__ == "__main__":

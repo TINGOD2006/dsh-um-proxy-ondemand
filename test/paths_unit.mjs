@@ -94,13 +94,23 @@ check('defaultsOf 的每個路徑都落在指定的家目錄底下', () => {
   assert.equal(defaults.logFile, path.join(fakeHome, 'proxy.log'))
   assert.equal(defaults.stateFile, path.join(fakeHome, 'ondemand-8788.state.json'))
 })
-// ── 代理腳本：家目錄優先，沒有才用自帶副本 ──────────────────────────────
-check('resolveScript：家目錄有就用家目錄那份', () => {
+// ── 代理腳本：家目錄優先（需具備復原協議），沒有才用自帶副本 ──────────
+check('resolveScript：家目錄有且具備新協議就用家目錄那份', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-paths-home-'))
   const local = path.join(home, 'um_opencode_setup.py')
-  fs.writeFileSync(local, '# local copy\n')
+  fs.writeFileSync(local, '# local copy\nCAMPAIGN_BUDGET_SECONDS\ndef request_token_renewal\ndef renewal_pending_for\n[um_request_not_dispatched]\ndef login_takeover_requested\n')
   try {
     assert.equal(resolveScript(local), local)
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true })
+  }
+})
+check('resolveScript：家目錄的舊版腳本缺少協議時改用 vendor 副本', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-paths-legacy-'))
+  const local = path.join(home, 'um_opencode_setup.py')
+  fs.writeFileSync(local, '# old local copy without the recovery protocol\n')
+  try {
+    assert.equal(resolveScript(local), bundledScriptPath())
   } finally {
     fs.rmSync(home, { recursive: true, force: true })
   }

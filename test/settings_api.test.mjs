@@ -21,6 +21,7 @@ import {
   LLM_ENTRY_NAME,
   ensureProvider,
   findEntry,
+  mergeProviderDefaults,
   modelsSyncOutcome,
   parseSettingsPatch,
   providerDefaults,
@@ -30,7 +31,16 @@ import {
   registerSettingsApi,
   settingDefaults,
   tokenInfo,
+  upgradeProviderSettings,
 } from '../lib/settings-api.js'
+import {
+  UM_PROVIDER_TIMEOUT_MS,
+  UM_RETRYABLE_CODES,
+  UM_STREAM_IDLE_TIMEOUT_MS,
+  defaultRetryPolicy,
+  isLegacyRetryPolicy,
+  retryPolicyUpgrade,
+} from '../lib/retry-policy.js'
 import { emptyLedger, recordRequest } from '../lib/usage.js'
 
 const ENTRY_ID = 'dsh-um-proxy-ondemand'
@@ -280,14 +290,23 @@ test('POST /account 找不到腳本時回 500 並說明是哪個路徑', async (
 
 // ── 金鑰 ──────────────────────────────────────────────────────────────────
 
-test('POST /api-key 會寫進 credentials', async () => {
+test('POST /api-key 只同步與代理檔案相同的值', async t => {
   const credentials = fakeCredentials({ configured: false, writable: true })
-  const { route } = mount({ credentials }, baseOptions)
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'um-key-test-'))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  fs.writeFileSync(path.join(home, 'local-api-key'), 'abc123')
+  const { route } = mount({ credentials }, { ...baseOptions, home })
+  const mismatch = await call(route, 'POST', '/api-key', { value: 'wrong' })
+  assert.equal(mismatch.status, 409)
+  assert.deepEqual(credentials.sets, [])
   const res = await call(route, 'POST', '/api-key', { value: '  abc123  ' })
 
   assert.equal(res.status, 200)
   assert.equal(res.body.ok, true)
   assert.deepEqual(credentials.sets, [['UM_GENAI_API_KEY', 'abc123']])
+  const imported = await call(route, 'POST', '/api-key', { useLocalKey: true })
+  assert.equal(imported.status, 200)
+  assert.equal(JSON.stringify(imported.body).includes('abc123'), false)
 })
 
 test('POST /api-key 空值 400、唯讀 409、無服務 503', async () => {
@@ -446,6 +465,15 @@ test('providerDefaults 跟著埠號走，並沿用同一把金鑰參照', () => 
   assert.equal(defaults.apiKeyEnv, 'UM_GENAI_API_KEY')
   assert.equal(defaults.api, 'openai-completions')
   assert.deepEqual(defaults.models, [])
+  assert.equal(defaults.headers['X-UM-Retry-Owner'], 'dsh')
+  assert.equal(defaults.retryPolicy.mode, 'normal')
+  assert.equal(defaults.retryPolicy.maxRetries, 60)
+  assert.deepEqual(defaults.retryPolicy.retryableCodes, [...UM_RETRYABLE_CODES])
+  assert.deepEqual(defaults.retryPolicy.backoff, { initialDelayMs: 3000, maxDelayMs: 3000, jitterRatio: 0 })
+  assert.equal(defaults.streamIdleTimeoutMs, UM_STREAM_IDLE_TIMEOUT_MS)
+  assert.equal(defaults.timeoutMs, UM_PROVIDER_TIMEOUT_MS)
+  assert.ok(!defaults.retryPolicy.retryableCodes.includes('UM_REQUEST_OUTCOME_UNKNOWN'))
+  assert.ok(!defaults.retryPolicy.retryableCodes.includes('RATE_LIMIT'))
   // 沒有 port 時退回預設埠，而不是 undefined
   assert.equal(providerDefaults({}).baseURL, 'http://127.0.0.1:8788/v1')
 })
@@ -498,7 +526,7 @@ test('ensureProvider：沒有 llm-pi-ai 條目時丟 503', async () => {
 test('ensureProvider：第一次建立會寫進 providers.um-genai', async () => {
   const editor = fakeEditorWithLlm()
   const ctx = { get: (name) => (name === 'configEditor' ? editor : undefined) }
-  const result = await ensureProvider(ctx, { port: 9123 })
+  const result = await ensureProvider(ctx, { port: 9123 }, [{ id: 'a', name: 'A' }])
 
   assert.equal(result.created, true)
   assert.equal(editor.calls.length, 1)
@@ -506,6 +534,11 @@ test('ensureProvider：第一次建立會寫進 providers.um-genai', async () =>
   const written = editor.calls[0].next
   assert.equal(written.providers['um-genai'].baseURL, 'http://127.0.0.1:9123/v1')
   assert.equal(written.providers['um-genai'].displayName, 'UM GenAI (local proxy)')
+  assert.deepEqual(written.providers['um-genai'].models, [{ id: 'a', name: 'A' }])
+  assert.equal(written.providers['um-genai'].headers['X-UM-Retry-Owner'], 'dsh')
+  assert.equal(written.providers['um-genai'].retryPolicy.maxRetries, 60)
+  assert.equal(written.providers['um-genai'].streamIdleTimeoutMs, 1800000)
+  assert.equal(written.providers['um-genai'].timeoutMs, 3600000)
 })
 
 test('ensureProvider：已經有 provider 時不覆寫使用者調過的值', async () => {
@@ -538,21 +571,247 @@ test('ensureProvider：保留 llm-pi-ai 上其他 provider', async () => {
     })
   }
   const ctx = { get: (name) => (name === 'configEditor' ? editor : undefined) }
-  await ensureProvider(ctx, { port: 8788 })
+  await ensureProvider(ctx, { port: 8788 }, [{ id: 'a', name: 'A' }])
   const providers = editor.calls[0].next.providers
   assert.deepEqual(providers.other, { baseURL: 'http://x' })
   assert.ok(providers['um-genai'])
 })
 
+test('mergeProviderDefaults upgrades only the legacy plugin policy and keeps custom values', () => {
+  const legacy = {
+    baseURL: 'http://127.0.0.1:8788/v1',
+    headers: { 'X-UM-Retry-Owner': 'dsh', 'X-Custom': 'yes' },
+    retryPolicy: { mode: 'normal', maxRetries: 2, retryableCodes: ['SERVER', 'RATE_LIMIT', 'UM_SESSION_RENEWING'] },
+  }
+  assert.equal(isLegacyRetryPolicy(legacy.retryPolicy), true)
+  assert.equal(isLegacyRetryPolicy(defaultRetryPolicy()), false)
+  const upgraded = mergeProviderDefaults(legacy, providerDefaults({ port: 8788 }))
+  assert.equal(upgraded.retryPolicy.maxRetries, 60)
+  assert.deepEqual(upgraded.retryPolicy.backoff, { initialDelayMs: 3000, maxDelayMs: 3000, jitterRatio: 0 })
+  assert.equal(upgraded.headers['X-Custom'], 'yes')
+  assert.equal(upgraded.streamIdleTimeoutMs, UM_STREAM_IDLE_TIMEOUT_MS)
+  assert.equal(upgraded.timeoutMs, UM_PROVIDER_TIMEOUT_MS)
+
+  const custom = {
+    baseURL: 'http://127.0.0.1:8788/v1',
+    retryPolicy: { mode: 'normal', maxRetries: 7, retryableCodes: ['SERVER'], backoff: { initialDelayMs: 1000, maxDelayMs: 5000, jitterRatio: 0.1 } },
+    streamIdleTimeoutMs: 123456,
+    timeoutMs: 654321,
+  }
+  assert.equal(retryPolicyUpgrade(custom.retryPolicy), undefined)
+  const kept = mergeProviderDefaults(custom, providerDefaults({ port: 8788 }))
+  assert.deepEqual(kept.retryPolicy, custom.retryPolicy)
+  assert.equal(kept.streamIdleTimeoutMs, 123456)
+  assert.equal(kept.timeoutMs, 654321)
+})
+
+test('mergeProviderDefaults does not inject local-proxy policy into a custom baseURL', () => {
+  const external = { baseURL: 'https://example.test/v1', models: [{ id: 'm' }] }
+  const merged = mergeProviderDefaults(external, providerDefaults({ port: 8788 }))
+  assert.equal(merged.baseURL, 'https://example.test/v1')
+  assert.equal('headers' in merged, false)
+  assert.equal('retryPolicy' in merged, false)
+  assert.equal('streamIdleTimeoutMs' in merged, false)
+  assert.equal('timeoutMs' in merged, false)
+})
+
+test('upgradeProviderSettings upgrades a legacy local provider once and preserves custom policy', async () => {
+  const llm = fakeEntry('llm-pi-ai')
+  llm.options.name = LLM_ENTRY_NAME
+  let state = {
+    providers: {
+      other: { baseURL: 'http://other' },
+      'um-genai': {
+        baseURL: 'http://127.0.0.1:8788/v1',
+        displayName: 'mine',
+        models: [{ id: 'm' }],
+        retryPolicy: { mode: 'normal', maxRetries: 2, retryableCodes: ['SERVER', 'RATE_LIMIT', 'UM_SESSION_RENEWING'] },
+      },
+    },
+  }
+  let writes = 0
+  const editor = {
+    entries: () => [llm],
+    configuration: () => [{ entry: llm, override: state }],
+    edit: async (_entry, change) => {
+      writes += 1
+      state = change(state)
+    },
+  }
+  const ctx = { get: (name) => (name === 'configEditor' ? editor : undefined) }
+  const first = await upgradeProviderSettings(ctx, { port: 8788 })
+  assert.deepEqual(first, { updated: true, reason: 'upgraded' })
+  assert.equal(state.providers['um-genai'].retryPolicy.maxRetries, 60)
+  assert.equal(state.providers['um-genai'].displayName, 'mine')
+  assert.deepEqual(state.providers.other, { baseURL: 'http://other' })
+  const second = await upgradeProviderSettings(ctx, { port: 8788 })
+  assert.equal(second.updated, false)
+  assert.equal(writes, 1)
+
+  // A custom policy is left untouched.
+  state.providers['um-genai'].retryPolicy = { mode: 'normal', maxRetries: 7, retryableCodes: ['SERVER'] }
+  const custom = await upgradeProviderSettings(ctx, { port: 8788 })
+  assert.equal(custom.updated, false)
+  assert.equal(writes, 1)
+})
+
+test('readProvider exposes retry and timeout summary without leaking custom values', () => {
+  const editor = fakeEditorWithLlm()
+  editor.configuration = () => [{
+    entry: editor.llmEntry,
+    override: {
+      providers: {
+        'um-genai': {
+          baseURL: 'http://127.0.0.1:8788/v1',
+          models: [{ id: 'a', input: ['text'] }],
+          retryPolicy: defaultRetryPolicy(),
+          streamIdleTimeoutMs: 1800000,
+          timeoutMs: 3600000,
+        },
+      },
+    },
+  }]
+  const provider = readProvider({ get: (name) => (name === 'configEditor' ? editor : undefined) })
+  assert.equal(provider.retry.intervalMs, 3000)
+  assert.equal(provider.retry.maxRetries, 60)
+  assert.equal(provider.retry.windowMs, 180000)
+  assert.equal(provider.retry.upgradeRequired, false)
+  assert.equal(provider.streamIdleTimeoutMs, 1800000)
+  assert.equal(provider.timeoutMs, 3600000)
+})
+
+test('GET /status exposes cached schedule status without spawning; POST schedule routes use injected service', async () => {
+  const cached = { state: 'attention', tasks: [{ id: 'renew', name: 'UMGenAIProxy-Renew', status: 'missing' }] }
+  const calls = []
+  const ctx = { logger: { warn() {} } }
+  const { route } = mount(ctx, {
+    ...baseOptions,
+    readSchedules: () => cached,
+    ensureSchedules: async (options) => { calls.push(['ensure', options]); return { ok: true, state: 'ok', tasks: [] } },
+    removeSchedules: async (options) => { calls.push(['remove', options]); return { ok: true, state: 'ok', tasks: [] } },
+  })
+  const status = await call(route, 'GET', '/status')
+  assert.deepEqual(status.body.schedules, cached)
+  assert.equal(calls.length, 0)
+  const ensured = await call(route, 'POST', '/schedules/ensure', {})
+  assert.equal(ensured.status, 200)
+  assert.equal(ensured.body.ok, true)
+  const removed = await call(route, 'POST', '/schedules/remove', {})
+  assert.equal(removed.status, 200)
+  assert.deepEqual(calls.map(call => call[0]), ['ensure', 'remove'])
+  assert.equal(calls[0][1].home, baseOptions.home)
+  const badMethod = await call(route, 'GET', '/schedules/ensure')
+  assert.equal(badMethod.status, 405)
+})
+
+test('GET /status forwards the live session snapshot for the recovery card', async () => {
+  const gateway = {
+    state: 'login_required',
+    verifiedAt: 123456,
+    session: { phase: 'login_required', renewing: false, loginRequired: true, attempt: 0, owner: 'manual', lastError: 'sign_in_failed' },
+  }
+  const { route } = mount({ logger: { warn() {} } }, {
+    ...baseOptions,
+    gatewayStatus: async () => gateway,
+  })
+  const res = await call(route, 'GET', '/status')
+  assert.deepEqual(res.body.gateway, gateway)
+})
+
+test('POST /relogin 可在背景 campaign 進行中接管；可見登入已在跑時才拒絕', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'um-relogin-test-'))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  const calls = []
+  const ctx = { logger: { warn() {} } }
+  const { route } = mount(ctx, {
+    ...baseOptions,
+    home,
+    gatewayStatus: async () => ({ state: 'login_required', session: null }),
+    startVisibleLogin: async (cfg, targetHome) => {
+      calls.push({ cfg, targetHome })
+      return { started: true, timeoutSeconds: 170 }
+    },
+  })
+  const started = await call(route, 'POST', '/relogin', {})
+  assert.equal(started.status, 200)
+  assert.equal(started.body.ok, true)
+  assert.equal(started.body.started, true)
+  assert.equal(started.body.queued, false)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].targetHome, home)
+
+  fs.writeFileSync(path.join(home, 'renew-watchdog.state.json'), JSON.stringify({
+    phase: 'renewing', deadlineAt: Date.now() / 1000 + 100, owner: 'proxy',
+  }))
+  const queued = await call(route, 'POST', '/relogin', {})
+  assert.equal(queued.status, 200)
+  assert.equal(queued.body.started, true)
+  assert.equal(queued.body.queued, true)
+  assert.equal(calls.length, 2)
+
+  fs.writeFileSync(path.join(home, 'renew-watchdog.state.json'), JSON.stringify({
+    phase: 'renewing', deadlineAt: Date.now() / 1000 + 100, owner: 'manual',
+  }))
+  const blocked = await call(route, 'POST', '/relogin', {})
+  assert.equal(blocked.status, 409)
+  assert.match(blocked.body.error, /可見登入/)
+  assert.equal(calls.length, 2)
+  const wrongMethod = await call(route, 'GET', '/relogin')
+  assert.equal(wrongMethod.status, 405)
+})
+
+test('GET /status 帶出 Duo 記住此裝置的到期時間（唯讀快取）', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'um-duo-trust-test-'))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  fs.writeFileSync(path.join(home, 'renew-watchdog.duo-trust.json'), JSON.stringify({
+    version: 1, expiresAt: 1797461172.125, readAt: 1797461200.5,
+  }))
+  const { route } = mount({ logger: { warn() {} } }, {
+    ...baseOptions,
+    home,
+    gatewayStatus: async () => ({ state: 'ready', session: null }),
+  })
+  const res = await call(route, 'GET', '/status')
+  assert.equal(res.body.duoTrust.available, true)
+  assert.equal(res.body.duoTrust.expiresAt, 1797461172.125)
+  assert.equal(res.body.duoTrust.readAt, 1797461200.5)
+})
+
+test('GET /status 帶出可見登入的進度快照（waiting／running／failed）', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'um-visible-login-status-'))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  fs.writeFileSync(path.join(home, 'renew-watchdog.visible-login.json'), JSON.stringify({
+    phase: 'failed', error: 'lock_timeout', requestedAt: 1797461000.25, updatedAt: 1797461030.5,
+  }))
+  const { route } = mount({ logger: { warn() {} } }, {
+    ...baseOptions,
+    home,
+    gatewayStatus: async () => ({ state: 'login_required', session: null }),
+  })
+  const res = await call(route, 'GET', '/status')
+  assert.equal(res.body.relogin.available, true)
+  assert.equal(res.body.relogin.phase, 'failed')
+  assert.equal(res.body.relogin.error, 'lock_timeout')
+  assert.equal(res.body.relogin.requestedAt, 1797461000.25)
+  assert.equal(res.body.relogin.updatedAt, 1797461030.5)
+})
+
 test('POST /provider 會建立 provider 並回報模型同步結果', async () => {
   const editor = fakeEditorWithLlm()
   const syncCalls = []
+  let proxyInUse = false
   const ctx = { get: (name) => (name === 'configEditor' ? editor : undefined), logger: { warn() {} } }
   const { route } = mount(ctx, {
     ...baseOptions,
-    syncModels: async (cfg, profilePath) => {
-      syncCalls.push({ cfg, profilePath })
-      return { ok: true, output: 'verified: 7 models match the gateway' }
+    withModelProxy: async operation => {
+      proxyInUse = true
+      try { return await operation() } finally { proxyInUse = false }
+    },
+    syncModels: async (cfg, home) => {
+      assert.equal(proxyInUse, true)
+      syncCalls.push({ cfg, home })
+      assert.equal(editor.calls.length, 0)
+      return [{ id: 'a', name: 'A' }]
     },
   })
 
@@ -563,11 +822,12 @@ test('POST /provider 會建立 provider 並回報模型同步結果', async () =
   assert.equal(res.body.created, true)
   assert.equal(res.body.models.ok, true)
   assert.equal(syncCalls.length, 1)
-  // 有文件路徑就該傳給腳本，讓它寫回同一個 profile
-  assert.equal(syncCalls[0].profilePath, null)
+  assert.equal(syncCalls[0].home, baseOptions.home)
+  assert.equal(editor.calls.length, 1)
+  assert.equal(proxyInUse, false)
 })
 
-test('POST /provider：模型同步失敗時回滾剛建立的 provider', async () => {
+test('POST /provider：模型同步失敗時完全不寫設定', async () => {
   const editor = fakeEditorWithLlm()
   const ctx = { get: (name) => (name === 'configEditor' ? editor : undefined), logger: { warn() {} } }
   const { route } = mount(ctx, {
@@ -579,14 +839,9 @@ test('POST /provider：模型同步失敗時回滾剛建立的 provider', async 
 
   const res = await call(route, 'POST', '/provider', {})
 
-  assert.equal(res.status, 200)
-  assert.equal(res.body.created, true)
-  assert.equal(res.body.models.ok, false)
-  assert.match(res.body.models.error, /not running/)
-  // 留著空 models 的 provider 會讓 DSH 載入失敗，所以剛建立的必須收回
-  assert.equal(res.body.rolledBack, true)
-  const last = editor.calls[editor.calls.length - 1].next
-  assert.equal(last.providers?.['um-genai'], undefined)
+  assert.equal(res.status, 500)
+  assert.match(res.body.error, /not running/)
+  assert.equal(editor.calls.length, 0)
 })
 
 test('POST /provider：同步失敗但 provider 本來就有時不回滾', async () => {
@@ -603,10 +858,8 @@ test('POST /provider：同步失敗但 provider 本來就有時不回滾', async
 
   const res = await call(route, 'POST', '/provider', {})
 
-  assert.equal(res.body.created, false)
-  assert.equal(res.body.rolledBack, false)
-  const last = editor.calls[editor.calls.length - 1].next
-  assert.equal(last.providers['um-genai'].displayName, 'mine')
+  assert.equal(res.status, 500)
+  assert.equal(editor.calls.length, 0)
 })
 
 test('POST /provider 在沒有 configEditor 時回 503', async () => {
@@ -614,6 +867,30 @@ test('POST /provider 在沒有 configEditor 時回 503', async () => {
   const res = await call(route, 'POST', '/provider', {})
   assert.equal(res.status, 503)
   assert.match(res.body.error, /configEditor/)
+})
+
+test('port updates move the local provider and scheduled runtime together', async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'um-port-test-'))
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }))
+  const plugin = fakeEntry()
+  const llm = fakeEntry('llm-pi-ai')
+  const applied = new Map([
+    [plugin, { port: 8788, alwaysOn: true }],
+    [llm, { providers: { 'um-genai': { baseURL: 'http://127.0.0.1:8788/v1' } } }],
+  ])
+  const configEditor = {
+    documentPath: path.join(home, 'desktop', 'cordis.patch.yml'),
+    entries: () => [plugin, llm],
+    edit: async (entry, update) => applied.set(entry, update(applied.get(entry))),
+  }
+  const { route } = mount({ configEditor }, {
+    ...baseOptions, home, portHealth: async () => ({ ok: false, refused: true }),
+  })
+  const response = await call(route, 'POST', '/settings', { values: { port: 9200, alwaysOn: false } })
+  assert.equal(response.status, 200)
+  assert.equal(applied.get(llm).providers['um-genai'].baseURL, 'http://127.0.0.1:9200/v1')
+  assert.equal(applied.get(plugin).port, 9200)
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(home, 'um-dsh-runtime.json'), 'utf8')), { port: 9200, alwaysOn: false })
 })
 
 test('modelsSyncOutcome：0 與 20 都算成功，20 代表有改寫', () => {

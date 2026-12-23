@@ -6,6 +6,99 @@ DSH 的 `um-genai` provider 指向這個代理；以前它靠一個「登入時�
 的排程工作常駐，即使整天沒用到該模型也一直佔著一個 Python 行程（以及它自己的
 headless Chrome）。這個外掛把它改成 **按需喚醒 ＋ 閒置 15 分鐘自動關閉**。
 
+## 最新行為（2026-12-17）：登入掉了就自動接回來，重試 3 秒 × 3 分鐘
+
+- **DSH 端重試由 `llm-retry` 接手，代理不再包一層重試 POST。**
+  `providerDefaults()` 寫入 `retryPolicy: { mode: normal, maxRetries: 60,
+  retryableCodes: [UM_SESSION_RENEWING, UM_BACKEND_UNAVAILABLE, UM_UPSTREAM_UNREACHABLE],
+  backoff: { initialDelayMs: 3000, maxDelayMs: 3000, jitterRatio: 0 } }`，即每個失敗的 step
+  最多重試 60 次、每次固定等 3 秒，總等待約 180 秒。`: 60` 是「重試次數」，不含第一次請求。
+- **只重放「尚未輸出任何可見內容」的失敗。** 已輸出任何文字／推理／工具參數的，
+  不論 code 是什麼都標成不可重試的 `UM_REQUEST_OUTCOME_UNKNOWN`。但如果 POST 送出後、
+  **輸出第一個可見 chunk 之前**上游就斷線（DSH 收到 `stream ended without finish_reason`
+  或代理的 `[um_request_outcome_unknown]`），會改標成 `UM_UPSTREAM_UNREACHABLE` 讓 DSH
+  3 秒後重送整個 step。2026-12-18 修正：之前把所有 `stream ended without finish_reason`
+  都當成 outcome unknown，長 session（UM 在 55 秒後 `IncompleteRead(0 bytes)`）就因此直接中斷。
+  泛用 `SERVER`、`TRANSPORT`、`TIMEOUT`、`AUTH`、`QUOTA` 不在白名單。HTTP 429
+  （`RATE_LIMIT`）不自動重試，避免沒有 `Retry-After` 時每 3 秒重送 61 次的風暴。
+- **401 後不再讓請求執行緒卡在登入。** 代理看到 UM token 被拒時，啟動**一個背景復原
+  campaign**，HTTP 立即回 `503 um_session_renewing`（`Retry-After: 3`，body 含
+  `[um_session_renewing]`）；DSH 每 3 秒重試，而背景 campaign 在約 180 秒窗口內：
+  先無條件用 gateway 實測目前 token（處理「重登拿回同一個 JWT」）、第一次先試 silent capture
+  （15 秒），需要時再跑背景 `auto_login`（每次上限 75 秒，失敗後等 3／6／10 秒再試）。
+  campaign 全程持有 `renew-watchdog.lock`，和 Windows 排程看門狗跨进程單飛；等待 request
+  只回 503，不送多餘的 401 到 UM，也不阻塞。只有整個 campaign 仍失敗才回
+  `401 um_session_expired`，同一個 token 30 秒內不再重開；DSH 端停止重試，使用者可再送一次。
+- **只寫入已驗證的 token。** `probe_um_token(fresh) is True` 才覆寫 `upstream-token`；
+  gateway 不可達（`None`）不會被當成成功，也不會被當成永久拒絕。成功時更新
+  `renew-watchdog.last-success` 並清除 `renew-watchdog.login-required`。403 直接視為權限拒絕，
+  不在請求路徑同步 probe token。
+- **共享復原狀態與可見登入入口。** 代理、排程看門狗與可見登入 helper 共用原子寫入的
+  `renew-watchdog.state.json`（`phase / owner / rejectedHash / attempt / deadlineAt /
+  nextAttemptAt / generation / lastError`；不含明文 token）。排程若遇到代理 campaign 正持有
+  `renew-watchdog.lock`，記一筆「recovery campaign already active」並以 0 結束，不再產生
+  `Last Result 1` 假警報；背景 watchdog 尊重共享 `nextAttemptAt`，請求路徑則仍可在自己的短冷卻後
+  觸發新 campaign。設定頁新增「登入與自動復原」卡，顯示目前階段、處理者、嘗試次數、截止時間與
+  最近錯誤，並有「立即開啟登入視窗」按鈕：`POST /relogin` 會啟動 `scripts/um-visible-login.py`，
+  關閉隱藏桌面登入瀏覽器，再執行 `um_opencode_setup.py login --window`，讓你在真正可見的
+  Chrome 完成 Duo／憑證。登入成功或失敗都會寫回共享狀態，設定頁接著自動更新，不用重啟 DSH。
+- **背景復原進行中也可以接管。** 設定頁的登入按鈕不再因 `renewing` 而變灰（只有
+  `owner: manual` 的可見登入正在跑時 `/relogin` 才回 409）。按下後 helper 先寫
+  `renew-watchdog.takeover`；背景 campaign 的 `auto_login`／`_campaign_renewal` 輪詢到這個
+  marker 就會 yield 登入鎖（共享狀態記 `manual_takeover`，保留 240 秒冷卻），helper 最多等
+  30 秒拿鎖，接手後立刻開可見登入視窗。所以「卡住」時可以直接在設定頁叫它讓位，不必等
+  180 秒的 background 視窗跑完。
+- **排程看門狗正在登入時也可被接管中斷。** `um-renew.py` 的 `login_process` 會用 watcher
+  每 0.25 秒檢查 takeover marker；一見到就 kill 登入子程序並拋 `LoginCancelled`，不寫
+  失敗退避或 `login-required`。`um-visible-login.py` 接手後照原先流程開可見視窗。
+  可見登入進度另寫 `renew-watchdog.visible-login.json`（waiting／running／succeeded／
+  failed）；`/status` 新增 `relogin` 欄位，復原卡會顯示「已排隊接管」「可見登入已開啟」
+  或具體失敗（例如 `lock_timeout`）。
+- **Duo「記住此裝置」到期提醒。** 成功登入後（排程續期成功也一樣）`scripts/um_duo_trust.py`
+  唯讀 private profile 的 Chrome cookie DB，取 `browsertrust|…` cookie 的到期時間，寫入
+  `renew-watchdog.duo-trust.json`（只有到期時間與讀取時間，沒有 cookie 值）。`/status` 新增
+  `duoTrust: { available, expiresAt, readAt }`，設定頁復原卡的「Duo 記住此裝置」欄顯示
+  「有效至 …（剩 N 天）」；剩不到 3 天或已過期時會出現提醒，要你按「立即開啟登入視窗」
+  重新登入以延長。這個 cookie 讀不到時不會抹掉上次的紀錄。
+- **睡醒後的暫時性埠探測失敗會重試。** `ensure_proxy` 檢查 8788 是否已被佔用時，若
+  `socket.create_connection` 回的不是 `ConnectionRefusedError`（例如電腦睡眠喚醒那一瞬
+  loopback stack 仍未回應），現在會再試 3 次（0.4／0.8 秒退避），並把實際的
+  `OSError` 類型寫進 log；以前 14:14 一覺醒來出現
+  `cannot establish whether port 8788 is free; deferring startup` 之後就不開代理，要等
+  DSH 重啟才回來。
+- **長任務逾時放寬。** `streamIdleTimeoutMs: 1800000`（30 分鐘沒有下一個 chunk 才逾時；
+  有持續輸出時每次收到 chunk 都重新計時）＋ `timeoutMs: 3600000`（避免 OpenAI SDK 預設
+  10 分鐘先砍掉等待 response headers 的長推理）；本機代理上游 socket 讀逾時為 2100 秒。
+- **舊 provider 設定自動升級。** DSH 啟動後在背景呼叫 `upgradeProviderSettings()`：只把
+  本外掛舊版留下的 `maxRetries: 2` / 無 backoff 政策、缺少的 `X-UM-Retry-Owner`、
+  `streamIdleTimeoutMs`、`timeoutMs` 補成新預設；使用者自訂 policy、自訂 headers、自訂
+  baseURL、自訂逾時一律保留。設定頁的 provider 卡會顯示目前重試政策、估算窗口、兩個逾時與
+  升級警示。
+- **自動執行與自修復。** `alwaysOn` 時宿主啟動會喚醒代理，且插件每 30 秒在行程內檢查
+  `/health`，代理掛掉時補位（`stats.watchdogRestarts`）。Windows 上 bundle 預設
+  `manageSchedules: true`，DSH 啟動會在背景確保兩個目前使用者（InteractiveToken、
+  LeastPrivilege、密碼不入庫）的排程：`\UMGenAIProxy-Renew` 每 5 分鐘（執行期限 15 分鐘）、
+  `\UMGenAIProxy-Models` 每 30 分鐘（期限 5 分鐘），都設 `IgnoreNew`、`StartWhenAvailable`、
+  電池可跑、不喚醒。只在 `RegistrationInfo.Description` 有
+  `dsh-um-proxy-ondemand:managed:v1` 才更新／刪除；同名但無 marker 的排程只會回報衝突，不會
+  被覆寫。設定頁的「背景排程」卡可看快取狀態、按「建立／修復排程」或「移除外掛建立的排程」。
+  非 Windows 會回報 `unsupported_platform`，不影響 DSH 行程內看門狗。
+  若你之前照舊版 README 手動建立過同名 `UMGenAIProxy-Renew`／`UMGenAIProxy-Models`（沒有 marker），
+  外掛會標成 `conflict_external` 而不動它；請先用工作排程器刪除舊的兩個 task，再按「建立／修復排程」。
+- **腳本載入會檢查協議。** `resolveScript()` 仍偏好家目錄副本，但只有該副本含新復原協議
+  （`CAMPAIGN_BUDGET_SECONDS`、`request_token_renewal`、`renewal_pending_for`、
+  `[um_request_not_dispatched]`、`def login_takeover_requested`）才使用；家目錄是舊版而 vendor 有新版時會改用 vendor，
+  避免「新 DSH policy + 舊代理」導致 503 完全不重試。使用者更新且含協議的家目錄副本仍優先。
+  Python 端 `scripts/um_setup_script.py` 鏡像同一組 markers：`um-renew.py` 與
+  `um-visible-login.py` 在家目錄腳本缺失／太舊時也會改用 vendor，不再直接報 missing。
+- **實測與限制。** 隔離測試全部通過（Python 161、settings 59、client bundle 2、plugin stability 15、
+  schedules 18、proxy stability 14、always-on 9；包含真實代理子程序＋假 gateway 的黑箱復原測試，
+  見下方測試表）；Windows Task Scheduler 的兩個 owned 排程已在
+  本機以目前使用者實際建立，第二次 ensure 回 `noop`，排程也確實被觸發（Renew／Models 的 log 有寫入）。
+  2026-12-17 06:46 曾用可見登入視窗成功續期（token 有效至 15:45）；如果 Duo 要求核准，仍必須
+  由使用者在手機完成（或臨時改用可見 `refresh`）。低完整性自動化環境無法操作 Task Scheduler，
+  但一般桌面 session 可以。
+
 ## 安裝
 
 ### 前置條件
@@ -13,7 +106,7 @@ headless Chrome）。這個外掛把它改成 **按需喚醒 ＋ 閒置 15 分�
 | 需要 | 說明 |
 | --- | --- |
 | **UM 帳號** | 本外掛服務的是澳門大學的 GenAI 校園 gateway（`https://chat.genai.um.edu.mo`）。沒有 UM 帳號就沒有東西可以代理。 |
-| **`um_opencode_setup.py`** | 代理本體（OpenAI 相容的本機服務），UM 校內發放的單檔工具。**外掛自帶一份在 [`vendor/um_opencode_setup.py`](vendor/um_opencode_setup.py)**，所以乾淨的機器裝完就能直接跑。`~/.um-opencode/` 那份優先（你自己更新過、或 UM 發了新版就以它為準），家目錄沒有才退回自帶副本；**只有在兩邊都沒有時才會失敗**。 |
+| **`um_opencode_setup.py`** | 代理本體（OpenAI 相容的本機服務），UM 校內發放的單檔工具。**外掛自帶一份已同步修正的 [`vendor/um_opencode_setup.py`](vendor/um_opencode_setup.py)**；`~/.um-opencode/` 那份若含新復原協議就優先，舊版或缺檔則退回 vendor 副本。**兩邊都沒有才會失敗**。 |
 | **Node.js 22 以上** | 宿主本身的需求；跑本 repo 的測試要 24（用到實驗性的 module mock）。 |
 | **Python 3.10 以上** | 建議 3.12。Windows 安裝時勾 **Add python.exe to PATH**，或稍後在設定頁直接填絕對路徑。 |
 
@@ -25,7 +118,7 @@ headless Chrome）。這個外掛把它改成 **按需喚醒 ＋ 閒置 15 分�
 dsh plugin --profile desktop add dsh-um-proxy-ondemand
 ```
 
-這是首選：從 npm registry 抓發佈快照（`latest` 標籤，目前是 1.4.x），不必讓 pnpm 從 git 建置，也吃得到 registry 的快取。
+這是首選：從 npm registry 抓發佈快照（`latest` 標籤，目前是 1.6.x），不必讓 pnpm 從 git 建置，也吃得到 registry 的快取。
 
 想跟 `main` 最新 commit（例如還沒發版的修正）就改用 git 來源：
 
@@ -82,7 +175,7 @@ dsh plugin --profile desktop add github:TINGOD2006/dsh-um-proxy-ondemand
 
 補的方法有兩種：
 
-1. **設定頁按鈕（建議）**：DSH 設定 → 外掛 →「UM 代理」→「模型選單（um-genai provider）」那張卡 → 按 **建立 um-genai provider**。它會用 `configEditor` 把 `displayName` / `apiKeyEnv` / `api` / `baseURL` / `models` 寫進 profile patch，接著跑 `scripts/um-models-sync.py --apply` 連本機代理抓 gateway 目前提供的模型 id（代理沒開會自己醒），最後提示你重啟 DSH。
+1. **設定頁按鈕（建議）**：DSH 設定 → 外掛 →「UM 代理」→「模型選單」→ **建立 um-genai provider**。外掛先喚醒代理、讀取並驗證模型清單，再用一次 `configEditor` 編輯寫入完整 provider。狀態頁會比對 DSH 已載入的模型與設定。
 2. **手動**：把下面這段貼進 profile 的 `cordis.patch.yml`，再跑 `python -B scripts/um-models-sync.py --apply` 補模型清單。
 
 ```yaml
@@ -101,9 +194,9 @@ dsh plugin --profile desktop add github:TINGOD2006/dsh-um-proxy-ondemand
 
 `models: []` 只是佔位，`um-models-sync.py --apply` 會把它換成真正的清單（並留下 `.bak-models-<時間>` 備份）。跑完要重啟 DSH，選單才會重讀。
 
-按鈕已經有 provider 時只會補缺的鍵，你手動調過的 `displayName`、埠號、模型子集都不會被蓋掉。
+已有 provider 時會更新模型清單，並保留自訂顯示名稱、網址、重試政策及個別模型的額外設定。
 
-如果按鈕**剛建立** provider 卻抓不到模型清單（最常見是還沒登入 UM 帳號、代理起不來），它會把剛寫進去的 provider 收回，而不是留下一個 `models` 空白的 provider —— 後者會讓 DSH 載入時直接報 `provider "um-genai" resolves no models`。先到「UM 帳號」登入、確認代理跑得起來，再按一次就好。
+若模型清單無法取得，設定頁會回報原因，並保留原有設定。
 
 ### 環境變數
 
@@ -112,7 +205,7 @@ dsh plugin --profile desktop add github:TINGOD2006/dsh-um-proxy-ondemand
 | `UM_OPENCODE_HOME` | `~/.um-opencode` | 代理腳本、日誌、狀態檔、續期看門狗紀錄的家目錄。JS 與 Python 兩邊共用同一條規則。 |
 | `UM_PYTHON` | 自動偵測 | 明確指定 Python 解譯器；設了就跳過偵測。 |
 | `UM_UPSTREAM_BASE` | `https://chat.genai.um.edu.mo` | 上游 gateway。換校區或測試環境才需要改。 |
-| `UM_HIDDEN_LOGIN` | `1` | 設 `0` 可關掉「隱藏桌面登入」，回到會彈出可見視窗的舊行為。 |
+| `UM_HIDDEN_LOGIN` | `1` | 設 `0` 可跳過 Windows 私有桌面，改用 headless Chromium 在背景登入。 |
 | `UM_TEST_PYTHON` | — | 只影響測試，不影響正式代理。 |
 
 ### 驗證裝好了
@@ -138,9 +231,9 @@ curl.exe http://127.0.0.1:<GUI埠>/um-proxy-ondemand/api/status
 | 設定頁顯示「找不到腳本」 | `~/.um-opencode/um_opencode_setup.py` 不存在，**而且**外掛自帶的 `vendor/um_opencode_setup.py` 也不在（例如只裝了 `lib/`、或有人刪掉了 `vendor/`） | 通常不必處理——自帶副本會接手。真的兩邊都沒有時：重裝外掛補回 `vendor/`，或把 `UM_OPENCODE_HOME` / 設定頁的「腳本路徑」指到正確位置 |
 | 喚醒失敗，錯誤訊息是 `proxy script not found: <路徑> — this file is not part of the plugin` | 家目錄與 `vendor/` 都沒有代理腳本，所以連 spawn 都沒發生。正常安裝下不該出現 | 這句是外掛自己給的（不是 Python 的 `can't open file`）。重裝外掛取回 `vendor/` 副本，或把腳本放到那個路徑、設 `UM_OPENCODE_HOME`。狀態端點會回報 `host.script: { path, exists: false }`，設定頁狀態區塊同時顯示紅字警告 |
 | 冷啟動失敗，日誌有 `ENOENT` | Python 路徑不對 | 在設定頁填 `pythonw.exe` 的絕對路徑，或設 `UM_PYTHON` |
-| 回 401 | 上游 UM 登入 token 過期（不是 API key 錯） | 跑 `powershell -NoProfile -ExecutionPolicy Bypass -File scripts\um-recover.ps1 -Fix`，或等續期看門狗；詳見下方〈反代 401〉一節 |
+| 回 401 | 上游 UM 登入 token 過期（不是 API key 錯） | 新版會先自動在背景復原並讓 DSH 每 3 秒重試約 3 分鐘；若仍失敗可跑 `scripts\um-recover.ps1 -Fix` 或手機核准 Duo。詳見〈反代 401〉與最上面的最新行為 |
 | 埠被佔用 | 8788 上已經有別的行程在聽 | 設定頁改 `port`，或先找出佔用者；外掛不會殺不屬於自己的行程 |
-| 回 502／503／504 | UM 自己的模型後端連不上（503 的 body 是 Envoy 的 `upstream connect error`），不是本地設定錯 | 代理會自動重試 3 次（1s／3s／6s）；仍失敗就是 UM 那邊還沒恢復，等幾分鐘再試。詳見下方〈上游 5xx〉一節 |
+| 回 502／503／504 | UM 自己的模型後端連不上（503 的 body 是 Envoy 的 `upstream connect error`），不是本地設定錯 | DSH 聊天請求由 DSH 對 `503 no healthy upstream` 與本地未送出 502 以 3 秒 × 最多 3 分鐘重試；其他客戶端由代理重試 1／3／6 秒。仍失敗就是 UM 還沒恢復。詳見〈上游 5xx〉 |
 | 設定頁整頁空白 | 分頁沒註冊成功（少見） | 重啟 DSH；仍空白就查 `~/.dsh/profiles/desktop` 的 log |
 
 ### 移除
@@ -150,8 +243,10 @@ dsh plugin --profile desktop remove dsh-um-proxy-ondemand
 ```
 
 移除只拿掉外掛本身。已經在跑的代理行程不會被帶走（`alwaysOn: true` 的設計就是不讓 DSH 的生命週期管它），
-要一起收掉就 `python "$env:USERPROFILE\.um-opencode\um_opencode_setup.py" stop`；排程工作（如果建過）用
-`schtasks /Delete /TN "\UMGenAIProxy-Renew" /F` 清掉。
+要一起收掉就 `python "$env:USERPROFILE\.um-opencode\um_opencode_setup.py" stop`。由外掛自動建立的兩個排程
+可在設定頁「背景排程」卡按「移除外掛建立的排程」，或手動
+`schtasks /Delete /TN "\UMGenAIProxy-Renew" /F` 與 `schtasks /Delete /TN "\UMGenAIProxy-Models" /F`。
+（只會刪除外掛自己建立、帶 marker 的排程。）
 
 ## 它怎麼運作
 
@@ -183,7 +278,7 @@ DSH 關閉 → 順手關掉代理（不留孤兒行程）
 | 停止時檢查所有監聽者，只終止確認屬於此代理者 | 每個 PID 都須符合 Python 路徑、完整腳本路徑、`serve` 與埠號；外來服務會保留並回報停止未完成。 |
 | 不以 `state.pid` 作為終止依據 | Windows 會回收 PID。netstat 或 CIM 無法確認時會回報失敗，不退回舊狀態檔猜測。 |
 | 冷啟動時 `detached + windowsHide`，對象是 `pythonw.exe` | GUI 子系統 ＋ `DETACHED_PROCESS` ⇒ 不產生任何主控台視窗（已實測，見下）。 |
-| 家目錄那份腳本優先，`vendor/` 只是後備 | 使用者可能自己更新過那份工具，或 UM 發了新版；自帶副本只負責讓乾淨的機器能直接跑。反過來（自帶優先）會讓使用者的更新被悄悄忽略。 |
+| 家目錄那份腳本優先（但需含復原協議），`vendor/` 是後備 | 使用者可能自己更新過那份工具；但舊版家目錄腳本只會回 5 秒 Retry-After，與新 DSH 3 秒政策衝突，所以 `resolveScript()` 只在偵測到協議 markers 時選家目錄，否則安全退回 vendor。 |
 | spawn 前先檢查代理腳本存在 | 家目錄與 `vendor/` 都沒有時（例如只裝了 `lib/`、或有人刪掉 `vendor/`），自己先報 `proxy script not found: <路徑>` 比讓使用者去讀 Python 的 `can't open file` 或一句 `did not become healthy` 有用得多。 |
 
 ## 效率：熱路徑與喚醒延遲
@@ -203,6 +298,10 @@ health 快取（例如 2 秒內跳過）能再省 0.3ms，但代理若剛好死�
 
 另外，`python` 的直譯器啟動就佔了冷喚醒的大半——那是代理本身的成本，外掛只能把「其實已經好了卻還在等」的空窗拿掉。
 
+模組邊界與各檔案「擁有什麼決定」見 [`docs/architecture.md`](docs/architecture.md)；
+「是否用 Rust 重寫」的量測、成本與建議見 [`docs/rust-rewrite.md`](docs/rust-rewrite.md)
+（2026-12-17：本機實測代理 SSE 額外開銷約 2.54 µs／event，常駐 44 MB WS）。
+
 ## 檔案
 
 | 檔案 | 作用 |
@@ -217,7 +316,12 @@ health 快取（例如 2 秒內跳過）能再省 0.3ms，但代理若剛好死�
 | `lib/plugin-log.js` | 把外掛的 `warn()` 落地到 `~/.um-opencode/plugin.log`（本地時間戳），任何寫入失敗都吞掉——記錄不能影響請求。 |
 | `lib/usage.js` | 用量帳本：`pickTokens`（兼容三種 usage 欄位寫法）、`recordRequest`（總數／模型／日期三份彙總）、節流落盤的 `createUsageStore`、給設定頁的 `summarise`。 |
 | `lib/settings-api.js` | 設定頁的後端：`/um-proxy-ondemand/api` 底下的 `/status`、`/settings`、`/account`、`/api-key`、`/provider`，含憑證寫入（走 stdin，不經過命令列）、金鑰儲存，以及寫入 `um-genai` provider 後跑模型同步。 |
+| `lib/status-readers.js` | 設定頁的唯讀狀態讀取器（`tokenInfo`／`readLogHealth`／`readDuoTrust`／`collectUsage`）：只讀檔、不碰 ctx、不 spawn；`settings-api.js` 再匯出以保持相容。 |
+| `lib/retry-policy.js` | DSH provider 的唯一政策來源：3 秒 × 60 次、安全重試白名單、30 分鐘串流閒置、60 分鐘請求逾時、舊政策遷移判定。 |
+| `lib/schedules.js` + `scripts/um-scheduled-tasks.ps1` | Windows 兩個背景排程的建立／修復／移除／狀態：ownership marker、single-flight、只維護 owned task、原子狀態檔。 |
 | `lib/client.js` | 設定頁的前端 bundle（手寫的模組載入器格式，只依賴 `react`，沒有建置步驟）。 |
+| `test/client_bundle.test.mjs` | 設定頁 bundle 的載入契約 smoke test（不渲染）：loader id、只 require `react`、`apply` 會註冊 `settings.section` 與 label。 |
+| `docs/architecture.md`、`docs/rust-rewrite.md` | 模組職責／共享狀態邊界，以及 Rust 重寫的效率量測與成本評估。 |
 | `test/ondemand_check.mjs` | 生命週期：冷啟動、沿用、停止、冪等、重複監聽。 |
 | `test/plugin_wiring.mjs` | 用 mock ctx 跑真的 `apply()`：非目標 provider 零成本放行、目標 provider 喚醒並轉送串流。 |
 | `test/idle_timeout.mjs` | 閒置自動關閉（用 `idleSeconds: 3` 壓縮週期）。 |
@@ -228,6 +332,10 @@ health 快取（例如 2 秒內跳過）能再省 0.3ms，但代理若剛好死�
 | `vendor/README.md` | 副本的來源、載入順序、雜湊與授權說明。 |
 | `scripts/um-recover.ps1` | 反代自救腳本：診斷 401（上游 UM token 過期 vs `local-api-key` 不對），可 `-Fix` 自動重新登入。 |
 | `scripts/um-renew.py` | 續期看門狗（獨立於代理）：每 5 分鐘檢查 JWT `exp`、**距上次成功續期的時間**和 gateway 是否真的接受 token，需要時自動跑 `login`、清掉殘留的登入 Chrome、先把登入瀏覽器放到隱藏桌面，並在續期後實測新 token。 |
+| `scripts/um_recovery_state.py` | 共享復原狀態 `renew-watchdog.state.json` 的唯一腳本端實作：原子寫入、sanitize、`begin_campaign`／`mark_success`／`mark_failure` 與 `nextAttemptAt` 計算；vendor 端內嵌同一協議。 |
+| `scripts/um_setup_script.py` | Python 版的 `resolveScript()`：家目錄 `um_opencode_setup.py` 有完整協議 markers 才用，否則退回 `vendor/`；`um-renew.py` 與 `um-visible-login.py` 共用。 |
+| `scripts/um-visible-login.py` | 由設定頁 `/relogin` 啟動的可見登入 helper：取得同一把 OS 鎖（背景持有時先寫 `renew-watchdog.takeover` 請它讓出，最多等 30 秒）、關閉隱藏登入 Chrome、以 `login --window` 開可見視窗，成功／失敗後寫回共享狀態與 token。 |
+| `scripts/um_duo_trust.py` | 唯讀登入 profile 的 Chrome cookie DB，取 Duo `browsertrust|…` cookie 的到期時間並寫 `renew-watchdog.duo-trust.json`（只含到期與讀取時間，沒有 cookie 值）；供設定頁的 Duo 到期提醒使用。 |
 | `scripts/um_hidden_window.py` | 把登入用的 Chrome 開在私有的 Win32 桌面上（使用者看不到，但渲染與 DevTools 照常），並把它的 debug 埠發佈到 `browser-debug-port`；可 `--status`／`--ensure`／`--close`／`--probe`。 |
 | `scripts/um_logs.py` | 日誌輪替與健康判斷的唯一擁有者：8 MB 輪替、保留三份、數 24 小時內的續期失敗、寫 `log-health.json`；可 `--json`／`--clean`／`--check`。 |
 | `scripts/um-usage.py` | 掃 `proxy.log` 與三份輪替備份，按日統計 `/v1/` 請求與失敗，寫 `um-log-usage.json`。 |
@@ -256,10 +364,13 @@ node test/idle_timeout.mjs
       config:
         port: 8788
         alwaysOn: true
+        manageSchedules: true
 ```
 
-可用欄位：`port`、`alwaysOn`、`idleMinutes`、`idleSeconds`（測試用短週期覆寫）、`provider`
-（預設比對 `um-genai`）、`python`、`script`、`logFile`、`stateFile`、`startupTimeoutMs`。
+可用欄位：`port`、`alwaysOn`、`manageSchedules`、`idleMinutes`、`idleSeconds`（測試用短週期覆寫）、
+`provider`（預設比對 `um-genai`）、`python`、`script`、`logFile`、`stateFile`、`startupTimeoutMs`；
+`watchIntervalMs`（內部選項，alwaysOn 行程內看門狗週期，預設 30000，低於 1000 會回預設）。
+`manageSchedules` 在 bundle 預設為 `true`；直接以 mock 呼叫 `apply()` 的單元測試不帶它，因此不會碰真實 Task Scheduler。
 
 ### 常駐模式（`alwaysOn: true`，目前預設）
 
@@ -271,14 +382,15 @@ node test/idle_timeout.mjs
 | 宿主啟動 | 等第一個 um-genai 請求才喚醒 | **立刻喚醒**（`ensureProxy`），DSH 一開就好 |
 | 閒置 | 15 分鐘後關掉 | **不關**（`idleTimerArmed` 永遠 `false`） |
 | 宿主關閉 | 把代理一起關掉 | **不關**，留下來繼續服務 |
-| 代理真的掛掉 | 沒人補 | 排程 `\UMGenAIProxy-Renew` 每 5 分鐘跑 `um-renew.py`，順便 `ensure_proxy()` 補位 |
-| 補位延遲 | — | 最多 5 分鐘（可用 `schtasks /Change /TN "\UMGenAIProxy-Renew"` 調整） |
+| 代理真的掛掉 | 下次使用時才喚醒 | 行程內看門狗每 **30 秒**檢查 `/health` 並補位；DSH 關掉後由排程 `\UMGenAIProxy-Renew` 每 5 分鐘 `ensure_proxy()` |
+| 補位延遲 | 下一次請求 | DSH 開著時 ≤30 秒；DSH 關著時 ≤5 分鐘（或排程的下一次觸發） |
 
 `idleMinutes: 0` 也等於常駐（比較好記）。狀態端點會回報 `alwaysOn: true`，
 `idleTimerArmed` 應為 `false`——如果還是 `true`，代表宿主跑的是舊版外掛，重啟 DSH 即可。
 
-> 常駐模式不會阻止你手動 `stop`；但下次看門狗（5 分鐘內）會再把它叫起來。
+> 常駐模式不會阻止你手動 `stop`；但行程內看門狗（約 30 秒）或排程看門狗會再把它叫起來。
 > 要暫時停用，先把排程 Disable：`schtasks /Change /TN "\UMGenAIProxy-Renew" /DISABLE`。
+> 背景排程由設定頁「背景排程」卡管理：可立即建立／修復或移除外掛建立的排程；同名但非本外掛建立者不會被改動。
 
 
 ## 怎麼確認它在運作
@@ -354,18 +466,23 @@ UM 的 gateway 在自家模型後端連不上時，會回 **503**，body 是 Env
 `upstream connect error ... transport failure reason: ...`；連線層失敗是 **502**，逾時是 **504**。
 這三種都**不是**本地設定或 token 的問題，重登也沒有用。
 
-代理的處理（`vendor/um_opencode_setup.py` 的 `ProxyHandler.upstream_with_retry()`）：
+代理的處理：
 
-1. 502／503／504 → 最多重試 3 次，退避 1s／3s／6s。聊天請求的傳輸例外只在建立 TCP/TLS 連線時重試，避免重送可能已受理的 POST。
-2. 重試前先跑一次 `probe_um_token()`（`GET /api/models`）判斷 token 是否真的被拒：
-   - 回 `False`（401／403）→ 才呼叫 `renew_token_once()`，換 token 後立刻重試。
-   - 回 `None`（網路錯誤或 5xx）→ **不重登**，只退避重試。
-3. 三次都失敗才把最後那個 5xx 回給呼叫端。
+1. **DSH 聊天 POST**（帶 `X-UM-Retry-Owner: dsh`）只送一次上游，避免代理與 DSH 雙重重試。
+   - `503 no healthy upstream` 會被 `dshFailure()` 改標成 `UM_BACKEND_UNAVAILABLE`，DSH 以 3 秒 × 60 次重試。
+   - 代理在送出 POST 前就失敗的 502 會帶 `[um_request_not_dispatched]`，DSH 改標成
+     `UM_UPSTREAM_UNREACHABLE` 並重試。送出後才失敗、但 DSH 尚未收到任何可見 chunk
+     （`stream ended without finish_reason`／`[um_request_outcome_unknown]`）同樣重試；
+     只有已輸出文字／推理／工具參數才標成 `UM_REQUEST_OUTCOME_UNKNOWN` 不重試。
+2. **其他呼叫端**（`GET /v1/models`、curl、OpenCode 等）的 `upstream_with_retry()` 對 502／503／504
+   最多重試 3 次（退避 1／3／6 秒）；POST 的傳輸例外只在 `UpstreamConnectError`（TCP/TLS 尚未送出）時重試，
+   避免重送已受理的請求。`diagnostics?probe=1` 只發一次（`attempts=1`）。
+3. 5xx 不再順便 probe 或重登。只有 401 才啟動背景 session 復原 campaign；429 的
+   `Retry-After`／`retry-after-ms` 會原樣轉送給呼叫端，DSH 不會對 429 自動做 3 秒重試風暴。
 
-第 2 點是刻意的：UM 後端掛掉時盲目重登會變成登入風暴（每次重登都要開隱藏瀏覽器、可能觸發 Duo），
-而且那段時間登入本身也會失敗。所以「上游錯誤就重取 token」只在 probe 證明 token 被拒時才做。
-
-`GET /v1/models` 與 `POST /v1/chat/completions` 都走這條路徑。代理收到 SSE 資料就轉送，並在回應開始後發生上游錯誤時關閉該串流。
+`GET /v1/models` 與 `POST /v1/chat/completions` 都走 `upstream_with_session()`。收到 SSE chunk 即轉送；
+回應開始後若上游中斷，只關閉該串流，不會把第二個 502 汙染進去。上游 5xx 錯誤不會觸發重登，
+只有確認 token 被拒（401）才做背景復原，避免 UM 後端掛掉時產生登入風暴。
 
 ## token 到期自動續期（排程看門狗）
 
@@ -388,9 +505,9 @@ UM 的 gateway 在自家模型後端連不上時，會回 **503**，body 是 Env
 | 續期後 gateway 仍拒絕新 token | 記成失敗（`token rejected by the gateway right after login`）並進入退避，不再假裝成功 |
 | 私有 profile 被殘留 Chrome 佔住、開不出 debug port | 自動 `taskkill` 那個殘留視窗再開新的（`closing stale Chrome holding the private profile: pid ...`） |
 | 需要登入（token 到期、或 gateway 拒收） | 先把登入瀏覽器開在**隱藏桌面**上（`um_hidden_window.py`），登入腳本直接接管那個瀏覽器：不彈窗。詳見「隱藏桌面登入」 |
-| 隱藏桌面那次登入沒完成（Duo 沒人按、密碼變了） | 關掉隱藏瀏覽器，改用一般可見視窗重試**一次**；10 分鐘內不再彈（記錄在 `renew-watchdog.visible-prompt`） |
-| 續期失敗 | 15 分鐘內不重試（避免每 5 分鐘都開一次登入窗），之後再試 |
-| 同時有另一個在看門狗在跑 | 用 `renew-watchdog.lock` 互斥，直接跳過 |
+| 背景登入需要人工處理（例如 Duo 或密碼變更） | DSH 狀態顯示需要登入。可在手機核准 Duo，或自行執行 `refresh`。 |
+| 排程看門狗續期失敗 | 15 分鐘內不重試（避免每 5 分鐘都開一次登入窗），之後再試；請求端另外有 <180 秒的 campaign |
+| 同時有另一個在看門狗在跑 | 用 `renew-watchdog.lock` 互斥；排程若看到共享狀態是 active campaign，記一筆 skip 並以 0 結束；代理的復原 campaign 全程持有同一把鎖，請求只快速回 503 |
 
 ### JWT `exp` 不是有效性證明（2026-10-25 事故）
 
@@ -447,10 +564,7 @@ login      : hidden desktop (UM_HIDDEN_LOGIN)
 起不來」，但實際上是我們自己把它的桌面關掉了。所以 `ensure_hidden_chrome()` 把
 `wait_for_devtools()` 包在 `try/finally` 裡，**確認瀏覽器起來之後才** `CloseDesktop`。
 
-什麼時候還是會彈：隱藏桌面那次登入沒完成。最常見是 Duo 推送到手機但沒人按，或密碼／MFA 狀態變了
-——只有人能處理，而且從腳本這邊分不出是哪一種。於是看門狗會關掉隱藏瀏覽器，改用一般可見視窗重試
-**一次**，並記下 `renew-watchdog.visible-prompt`：`VISIBLE_PROMPT_COOLDOWN = 600` 秒內不再彈第二次，
-避免變成每 5 分鐘騷擾一次。
+看門狗與 401 後的即時續期都在背景登入。若 UM 拒絕目前的 token，背景登入又無法完成，DSH 會顯示需要登入。**背景復原進行中也可以在設定頁按「接管並立即開啟登入視窗」**：它會叫背景嘗試讓出 OS 鎖，然後開可見 Chrome；可見登入成功後 token 會即時更新。
 
 | 指令 | 作用 |
 | --- | --- |
@@ -459,13 +573,13 @@ login      : hidden desktop (UM_HIDDEN_LOGIN)
 | `python -B scripts/um_hidden_window.py --close` | 關掉它，清掉埠檔與 PID 檔 |
 | `python -B scripts/um_hidden_window.py --probe` | 自我測試：開起來、確認 DevTools 有回應、再收乾淨 |
 
-`UM_HIDDEN_LOGIN=0`（或 `false`／`no`／`off`）可關掉這一層，回到「直接開可見視窗」的舊行為；
-`--status` 的 `login` 那行會顯示目前是 `hidden desktop` 還是 `visible window`。隱藏桌面只是把視窗
-移出你的螢幕，沒有繞過任何驗證：該按的 Duo 核准還是要按。
+`UM_HIDDEN_LOGIN=0`（或 `false`／`no`／`off`）可改用 headless 登入。`--status` 會顯示 `hidden desktop` 或 `headless browser`。UM 要求的 Duo 核准仍由使用者完成。
 
 檔案位置（都在 `%USERPROFILE%\.um-opencode\`）：`renew-watchdog.log`（每次判斷與結果）、
 `renew-watchdog.lock`、`renew-watchdog.last-fail`、`renew-watchdog.last-success`（上次續期成功的時刻）、
-`renew-watchdog.visible-prompt`（上次彈出可見視窗的時刻）、`hidden-window.pid`、`browser-debug-port`。
+`renew-watchdog.login-required`（上次確認需要登入的時刻）、`renew-watchdog.duo-trust.json`（Duo
+記住此裝置的到期時間）、`renew-watchdog.takeover`（可見登入短暫請求讓出鎖的 marker）、
+`hidden-window.pid`、`browser-debug-port`。
 
 ```powershell
 # 只看狀態，不動任何東西
@@ -478,27 +592,27 @@ python -B scripts\um-renew.py --probe
 python -B scripts\um-renew.py --force
 ```
 
-排程工作 `\UMGenAIProxy-Renew`（已建立，每 5 分鐘、只在目前使用者登入時執行）：
+排程工作 `\UMGenAIProxy-Renew`（每 5 分鐘、只在目前使用者登入時執行）。`manageSchedules: true` 時由外掛在啟動背景建立／修復（僅 Windows、使用目前使用者 InteractiveToken、不存密碼）；設定頁「背景排程」卡可看狀態與手動修復，不會覆寫非本外掛建立的同名排程：
 
 ```powershell
-schtasks /Query /TN "\UMGenAIProxy-Renew" /FO LIST /V    # Status: Ready、Last Result: 0
+schtasks /Query /TN "\UMGenAIProxy-Renew" /FO LIST /V    # 查看狀態
 schtasks /Run   /TN "\UMGenAIProxy-Renew"                # 手動觸發一次
-schtasks /Change /TN "\UMGenAIProxy-Renew" /DISABLE      # 不要自動續期時停用
-schtasks /Delete /TN "\UMGenAIProxy-Renew" /F            # 完全移除
+schtasks /Change /TN "\UMGenAIProxy-Renew" /DISABLE      # 不要自動續期時停用（外掛不會擅自重新啟用）
 ```
 
-若要重建（例如換電腦）：
-
-```powershell
-schtasks /Create /TN "\UMGenAIProxy-Renew" /SC MINUTE /MO 5 /F `
-  /TR '"pythonw" -B "%USERPROFILE%\<本 repo 目錄>\scripts\um-renew.py"'
-```
+若要手動刪除（只刪外掛自己建立的）：設定頁「背景排程」→「移除外掛建立的排程」，或
+`schtasks /Delete /TN "\UMGenAIProxy-Renew" /F`。如果刪掉了排程但 `manageSchedules` 仍是 `true`，
+下次 DSH 啟動會再建立；要永久停用請把 `manageSchedules` 設為 `false`。
 
 `login` 成功後代理**不用重啟**，下一個請求就會用新 token；Duo 若跳出核准，看門狗會自動點
-「Send me a push」，但仍需要你在手機上按核准（30 天 browertrust 內不會再問）。
+「Send me a push」，但仍需要你在手機上按核准（30 天 browertrust 內不會再問）。這顆
+`browsertrust` cookie 的到期時間會記在 `renew-watchdog.duo-trust.json`，設定頁的
+「Duo 記住此裝置」欄會顯示有效至何時；剩不到 3 天或已過期時會在復原卡顯示提醒。
 
-> 看門狗用的是 `python.exe -B`（不是 `pythonw.exe`）：`login` 會 `print` 很多訊息，
-> 在無主控台的 `pythonw` 下 `sys.stdout` 是 `None`，直接 `print` 會炸。
+> 排程 action 用使用者設定的 Python（通常是 `pythonw.exe`，不閃窗）；`um-renew.py` 內部要用管線讀
+> 登入輸出時會自動改用同目錄的 `python.exe`，所以不會遇到 `pythonw` 下 `sys.stdout is None`。
+> `cfg.python` 若不是存在的絕對路徑，排程管理器會在設定頁的「背景排程」卡回報 `python_not_absolute`／
+> `python_not_found`，不會猜測 PATH。
 
 ## 上游模型改名：自動同步
 
@@ -525,16 +639,18 @@ npm run um:models:apply    # 有漂移就改寫 profile 與 opencode.json
 
 | 結束碼 | 意思 |
 | --- | --- |
-| `0` | 兩份設定都與上游一致 |
+| `0` | 兩份設定都與上游一致；或 `--auto` 成功套用（背景排程把成功統一報 0） |
 | `10` | 有漂移（唯讀模式，還沒改） |
-| `20` | 已改寫設定檔 |
+| `20` | 手動 `--apply` 已改寫設定檔（`--auto` 改寫成功會回 `0`，避免 Task Scheduler 把 20 當失敗） |
 | `2` | 反代沒在跑／`/v1/models` 拿不到（先讓代理醒來或跑 `um:recover`） |
 | `3` | 認證失敗（`local-api-key` 不符） |
 | `4` | 設定檔或註冊表有問題 |
 | `5` | **核對失敗**（id 重複／上游沒有、名稱重複或空白、`maxTokens > contextWindow`、寫出的文字無法原樣 round-trip） |
 
-排程用的 `--auto` 模式把「代理睡著、`/v1/models` 連不上」視為「這次不用同步」（log 記一筆 `skipped:`、
-結束碼仍是 `0`），否則代理每次閒置關掉後，排程就會一直留下失敗紀錄。手動的唯讀檢查則照上表回 `2`。
+排程用的 `--auto` 在代理睡著時會改為直連 UM gateway；若兩邊都拿不到目錄，會把
+`um-models-sync.status.json` 寫成 `failed`、log 記一筆 `skipped:` 並回 `2`，讓 Task Scheduler
+能反映這次沒有完成（設定頁會顯示最近一次失敗原因）。手動唯讀檢查同樣回 `2`。每次 `--apply`／`--auto`
+都會原子更新 `um-models-sync.log` 旁的 `um-models-sync.status.json`（即使沒有漂移、不改設定也不寫 log）。
 
 中繼資料的優先序是「**上游 gateway 說的算，其次才是本地註冊表**」：
 
@@ -578,15 +694,16 @@ models:
 ```
 
 同步腳本已把這件事自動化：`info.meta.capabilities` 的 `vision`／`file_upload`／`file_context`
-任一為真就寫 `input: [text, image]`，否則寫 `input: [text]`；上游哪天收回視覺能力，下一次同步就會自己收回。
+DSH 的 `input` 依閘道的 `vision` 旗標和已驗證的模型家族覆寫產生。檔案上傳與檔案上下文旗標供附件使用。GPT-OSS 120B 固定使用文字輸入。
 
 上游是真的吃圖（2026-10-22 實測）：對 `DeepSeek-V4.1-Flash-1017` 送 1×1 PNG 的 `image_url`，
 回 `HTTP 200`、`usage.prompt_tokens_details.multimodal_tokens.image = 184`（上游確實處理了圖片）、內容 `Salmon`。
 
 改完同樣要**重啟 DSH host**，composer 的「照片」開關才會亮起來。
 
-排程工作 `\UMGenAIProxy-Models` 每 30 分鐘跑一次 `--auto`（沒有漂移時**完全不寫檔、不寫 log**，
-實測 ~80 ms；有漂移就自動改寫並記一筆）。要注意的是：**改完設定要重啟 DSH host**，模型選單才會換成新 id
+排程工作 `\UMGenAIProxy-Models` 每 30 分鐘跑一次 `--auto`（沒有漂移時不改設定、不寫 log，但會更新
+`um-models-sync.status.json`；有漂移就自動改寫、記一筆並以 0 結束）。由外掛的 `manageSchedules` 自動建立／修復。
+要注意的是：**改完設定要重啟 DSH host**，模型選單才會換成新 id
 （OpenCode 則是下次啟動讀設定）。
 
 ```powershell
@@ -624,15 +741,21 @@ $key = (Get-Content "$env:USERPROFILE\.um-opencode\local-api-key" -Raw).Trim()
 curl.exe -s -H "Authorization: Bearer $key" "http://127.0.0.1:8788/diagnostics?probe=1&log=1"
 ```
 
-回傳 `proxy`（pid／啟動時間／uptime）、`token`（剩餘秒數／到期時間）、`stats`（累計請求、上游失敗、
-重試次數、最後一次失敗訊息）、可選的 `log`（proxy.log 近 24 小時統計）與 `upstream`（即時探測上游）。
+回傳 `proxy`（pid／啟動時間／uptime／build）、`token`（剩餘秒數／到期時間）、`session`
+（`renewing`、`loginRequired`、`phase`、`attempt`、`deadlineAt`、`lastError`、`retryAfterSeconds`）、
+`stats`（累計請求、上游失敗、重試次數、最後一次失敗訊息）、可選的 `log`（proxy.log 近 24 小時統計）
+與 `upstream`（即時探測上游）。
 
-每次上游失敗都會多記一行 `upstream failed: <型別>: <訊息>`，重試時記
-`... failed (attempt 1/2): ...`。**502 只在「還沒開始送回應」時才送出**；已經開始串流的請求不會被
-第二個回應污染，而是直接斷線。
+**復原 campaign 狀態**：`phase` 在背景登入時是 `renewing`，成功後清掉 `login-required`；
+整個約 180 秒窗口仍失敗才變 `login_required`，同一個 token 30 秒內請求不再重開（回 401）。
+`session.renewing` 也會檢查跨进程的 `renew-watchdog.lock`。`/diagnostics?probe=1` 會實測目前 token；
+它只發一次上游請求，不會觸發重試或登入。
 
-**上游抖動自動重試**：連線被重置／`IncompleteRead`／`RemoteDisconnected`，以及上游回
-`502/503/504`，都會換一條新連線重試一次（連線層 0.4s、5xx 0.6s 後重試）；用完才把 502 回給客戶端。
+每次上游失敗都會多記一行 `upstream failed: <型別>: <訊息>`，非 DSH 的重試記
+`... failed (attempt 1/4); retrying: ...`／`... answered 503 (attempt 1/4); retrying`。
+**502 只在「還沒開始送回應」時才送出**；已經開始串流的請求不會被第二個回應污染，而是直接斷線。
+聊天 POST 的重試由 DSH 的 `llm-retry` 負責（3 秒固定、最多 60 次）；非 DSH 呼叫端才用代理端
+1／3／6 秒的三次重試。
 
 ## 日誌：輪替、健康檢查與設定頁檢視
 
@@ -969,11 +1092,11 @@ npm test
 
 | 指令 | 內容 | 碰得到 8788 嗎 |
 | --- | --- | --- |
-| `npm run test:unit` | 純單元，兩支：`efficiency_unit`（single-flight、輪詢排程、狀態檔節流、`healthDetail` 判定）＋ `paths_unit`（家目錄與四個路徑推導、Python 偵測順序、`defaultsOf` 不含作者機器的路徑、`resolveScript` 的家目錄／`vendor/` 順序） | 不會 |
+| `npm run test:unit` | 純單元：`efficiency_unit`、`paths_unit`（含舊家目錄腳本退回 vendor 的協議檢查）、`usage_unit`、`retry_policy_unit`（3 秒 × 60、安全白名單、不重試未知結果）、`schedules_unit`（排程 spec／ownership／single-flight／bridge 錯誤處理）、`client_bundle.test`（設定頁 bundle 載入契約） | 不會 |
 | `npm run test:always-on` | 常駐模式 9 項（啟動即喚醒、閒置不關、狀態端點、卸載不帶走代理） | 隨機回環埠 |
 | `npm run test:stability` | `proxy_stability` ＋ `plugin_stability`（後者要 `--experimental-test-module-mocks`） | 隨機回環埠 |
 | `npm run test:settings` | 設定頁 API（`lib/settings-api.js`） | 不會 |
-| `npm run test:scripts` | Python 全套 `*stability.py` | 不會 |
+| `npm run test:scripts` | Python 全套 `*stability.py`：`session_recovery_stability`（快速 503／背景 campaign／鎖）、`recovery_state_stability`（共享狀態協議）、`visible_login_stability`（可見登入 helper）、`recovery_blackbox_stability`（真實代理子程序＋假 gateway 的黑箱復原）等 | 不會 |
 
 幾個約定：
 
@@ -981,16 +1104,14 @@ npm test
 - **`UM_TEST_PYTHON`** 指定測試用的 Python；不影響正式代理用的那一個。沒設就自動偵測。
 - 生命週期測試在隨機回環埠啟停 `test/fixtures/proxy.py`，不會動到正式 8788，也不會開真實登入瀏覽器或讀真實憑證。
 - **測試不能依賴這台機器。** `detectPython` 會掃 `C:\Python3*`，所以在裝了 Python 的機器上「什麼都找不到」那條測試會假性失敗——用 `detectPython(env, { systemRoot: <不存在的目錄> })` 把那一檔關掉。同理 `renew_stability` 要把 `LAST_SUCCESS_FILE` 指到暫存目錄，否則「距上次成功續期超過 25 分鐘」會讓測試忽然開始登入，通過與否取決於上一次真實續期是多久以前。
-- 單跑一支：`node test/always_on.mjs`、`node test/efficiency_unit.mjs`、`node test/paths_unit.mjs`、`python -m unittest test.hidden_window_stability` 之類。
-- **不要 commit 本機化設定。** `cordis.patch.yml` 必須保持通用值（只有 `port` 與 `alwaysOn`）；`package.json` 的 python 指令不要寫死某台機器的路徑。個人路徑請留在**你自己 profile** 的 `cordis.patch.yml` 或設定頁裡——那裡本來就是拿來覆寫的。同理，README 裡的範例路徑請用 `%USERPROFILE%` 或 `<本 repo 目錄>`，不要貼自己的絕對路徑。
+- 單跑一支：`node test/always_on.mjs`、`node test/retry_policy_unit.mjs`、`node test/schedules_unit.mjs`、`python -B -m unittest discover -s test -p "session_recovery_stability.py"` 之類。若環境的 Node 子程序受限，Node 的 `node --test` 可加 `--test-isolation=none`；正常 host 不需要。
+- **不要 commit 本機化設定。** `cordis.patch.yml` 保持通用值（`port`、`alwaysOn`、`manageSchedules`）；`package.json` 不要寫死某台機器的路徑。個人路徑留在**自己的 profile** 或設定頁。README 範例用 `%USERPROFILE%` 或 `<本 repo 目錄>`。
 - 改 `lib/client.js` 不需要建置步驟（手寫的模組載入器格式），存檔後重新整理頁面就生效；**新增**設定分頁才要重啟 DSH。
 - 行為改動請附一支釘住它的回歸測試。這個 repo 的既有慣例是「測試名稱直接說明它防的是哪個事故」。
-- **換掉 `vendor/um_opencode_setup.py`** 時：同時更新 `vendor/README.md` 的大小、行數與 sha256 前 16 碼（`git show HEAD:vendor/um_opencode_setup.py | sha256sum`），並保留 `.gitattributes` 的 `text eol=lf`——換行被轉成 CRLF，雜湊就對不上了。`npm run test:unit` 只驗證副本存在、開頭是代理腳本；雜湊要靠上面那行手動核對。
+- **換掉 `vendor/um_opencode_setup.py`** 時：同時更新 `vendor/README.md` 的大小、行數與 sha256 前 16 碼（用 `Get-FileHash` 或 `sha256sum` 對實際檔案），保留 `.gitattributes` 的 `text eol=lf`——換行被轉成 CRLF，雜湊就對不上了。`npm run test:unit` 只驗證副本存在、開頭是代理腳本；雜湊要手動核對。家目錄副本的 `resolveScript()` 協議檢查要一起測。
 
 ## 授權
 
 本專案的程式碼（`lib/`、`scripts/`、`test/`、文件）是 MIT，見 [LICENSE](LICENSE)。
 
 `vendor/um_opencode_setup.py` **不是**本專案所寫：它是 UM 校內發放的工具，著作權屬原發放單位（澳門大學）。放在這裡只是為了讓外掛在乾淨的機器上能直接運作；若原發放單位要求移除，刪掉 `vendor/` 目錄即可，外掛會退回「家目錄必須自備腳本」的行為並給出對應的錯誤訊息。詳見 [`vendor/README.md`](vendor/README.md)。
-
-

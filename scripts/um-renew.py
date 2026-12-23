@@ -28,8 +28,9 @@ The login browser is started on a hidden Win32 desktop first (see
 scripts/um_hidden_window.py), so a renewal never puts a window on the user's
 screen: the auto-login script attaches to that browser instead of opening one of
 its own. When a human really has to finish the sign-in (a Duo push nobody
-approved, a changed password) the hidden browser is closed and the attempt is
-repeated once with a visible window, at most once every ten minutes.
+approved, a changed password), the background attempt times out and DSH shows
+that login is required; the watchdog never pops a visible window on its own.
+Run ``refresh`` manually if a visible login is needed.
 
 Every decision and every outcome is appended to renew-watchdog.log. When the
 token is still accepted the run costs one file read plus one small GET and exits
@@ -55,25 +56,32 @@ import subprocess
 import sys
 import socket
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.request
 
 HOME = pathlib.Path(os.environ.get("UM_OPENCODE_HOME", pathlib.Path.home() / ".um-opencode"))
 TOKEN_FILE = HOME / "upstream-token"
-SETUP_SCRIPT = HOME / "um_opencode_setup.py"
 BROWSER_PROFILE = HOME / "browser-profile"
 DEBUG_PORT_FILE = HOME / "browser-debug-port"
 HIDDEN_PID_FILE = HOME / "hidden-window.pid"
 LOG_FILE = HOME / "renew-watchdog.log"
 LOCK_FILE = HOME / "renew-watchdog.lock"
+TAKEOVER_FILE = HOME / "renew-watchdog.takeover"
 BACKOFF_FILE = HOME / "renew-watchdog.last-fail"
 # When the last renewal actually succeeded. The JWT cannot answer this: a fresh
 # login for the same session hands back the same token, so `iat` never advances.
 LAST_SUCCESS_FILE = HOME / "renew-watchdog.last-success"
-VISIBLE_PROMPT_FILE = HOME / "renew-watchdog.visible-prompt"
+LOGIN_REQUIRED_FILE = HOME / "renew-watchdog.login-required"
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from um_dsh_runtime import read_runtime
+import um_recovery_state as recovery_state
+import um_duo_trust
+import um_setup_script
+
+SETUP_SCRIPT = um_setup_script.resolve_setup_script(HOME)
 try:  # the module ships next to this script; a missing copy only loses the hiding
     import um_hidden_window
 except ImportError:  # pragma: no cover
@@ -103,17 +111,18 @@ LEAD_SECONDS = 20 * 60  # renew this long before the JWT expires
 # returns the same token, so an `iat`-based rule stays true forever (that is what
 # made the watchdog run a login, and pop a window, every five minutes).
 MAX_TOKEN_AGE_SECONDS = 25 * 60
-# A probe that only times out (gateway hiccup) must not postpone a refresh that
-# the token's age already justifies, so age wins once the retries are spent.
-PROBE_ERROR_AGE_SECONDS = 15 * 60
 PROXY_PORT = int(os.environ.get("UM_PROXY_PORT", "8788"))
 PROXY_HEALTH_TIMEOUT = 2.0
 PROXY_START_TIMEOUT = 30.0
 LOGIN_TIMEOUT_SECONDS = 120
 FAIL_BACKOFF_SECONDS = 15 * 60  # do not retry a failed login more often than this
-# A visible window is the last resort, only when a human has to finish the
-# sign-in, and then no more often than the login script's own prompt cooldown.
-VISIBLE_PROMPT_COOLDOWN = 600.0
+# A visible-login helper writes this marker while it asks for the lock.  If the
+# helper died mid-flight, ignoring the stale marker must never block renewals.
+TAKEOVER_STALE_SECONDS = 10 * 60
+
+
+class LoginCancelled(Exception):
+    """A visible-login helper asked for the lock while this sign-in was running."""
 
 
 def log(message: str) -> None:
@@ -308,7 +317,7 @@ def needs_renewal(exp: float | None, now: float, renewed_at: float | None = None
 _lock_handle = None
 
 
-def acquire_lock(now: float) -> bool:
+def acquire_lock(now: float, *, quiet: bool = False) -> bool:
     """Use an OS lock: crashes release it, and age never evicts a live owner.
 
     The lock file deliberately persists; unlinking a locked file allows a second
@@ -336,7 +345,8 @@ def acquire_lock(now: float) -> bool:
     except OSError as exc:
         if handle is not None:
             handle.close()
-        log(f"renewal lock unavailable ({type(exc).__name__}); skipping login")
+        if not quiet:
+            log(f"renewal lock unavailable ({type(exc).__name__}); skipping login")
         return False
 
 
@@ -457,19 +467,60 @@ def close_stale_login_window() -> None:
     # The next login replaces its debug-port file; leave it alone on kill failure.
 
 
-def login_process(command: list[str], timeout: int):
-    """Bound parent memory and reap the login process on timeout."""
+def login_process(command: list[str], timeout: int, *, cancel=None):
+    """Bound parent memory and reap the login process on timeout.
+
+    ``cancel`` (optional callable) is polled by a small watcher thread.  When it
+    returns true — a visible-login helper wrote the takeover marker — the child
+    is killed promptly so the OS lock can be handed over instead of waiting out
+    the whole login timeout.
+    """
     with tempfile.TemporaryFile() as output:
         process = subprocess.Popen(
             command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
+        stop = None
+        watcher = None
+        if cancel is not None:
+            stop = threading.Event()
+
+            def watch():
+                while not stop.is_set():
+                    if process.poll() is not None:
+                        return
+                    try:
+                        requested = bool(cancel())
+                    except Exception:  # noqa: BLE001 - cancellation is best effort
+                        requested = False
+                    if requested:
+                        try:
+                            process.kill()
+                        except OSError:
+                            pass
+                        return
+                    stop.wait(0.25)
+
+            watcher = threading.Thread(target=watch, daemon=True, name="um-login-cancel-watch")
+            watcher.start()
         try:
             returncode = process.wait(timeout=timeout + 90)
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait(timeout=5)
             raise
+        finally:
+            if stop is not None:
+                stop.set()
+            if watcher is not None:
+                watcher.join(timeout=1.0)
+        if cancel is not None and returncode != 0:
+            try:
+                cancelled = bool(cancel())
+            except Exception:  # noqa: BLE001
+                cancelled = False
+            if cancelled:
+                raise LoginCancelled("visible login requested the login lock")
         output.seek(0, os.SEEK_END)
         output.seek(max(0, output.tell() - 16384))
         return subprocess.CompletedProcess(command, returncode, stdout=output.read())
@@ -479,17 +530,25 @@ def hidden_login_enabled() -> bool:
     return os.environ.get("UM_HIDDEN_LOGIN", "1").strip().lower() not in ("0", "false", "no", "off")
 
 
+def takeover_requested() -> bool:
+    try:
+        if not TAKEOVER_FILE.is_file():
+            return False
+        return time.time() - TAKEOVER_FILE.stat().st_mtime < TAKEOVER_STALE_SECONDS
+    except OSError:
+        return False
+
+
 def hidden_login_report() -> dict:
     """Put a browser with a debug port on the hidden desktop.
 
     The auto-login script reuses whatever browser already exposes a debug port
     (open_login_window() returns None as soon as existing_debug_port() answers,
     and auto_login() attaches to that browser instead of launching one), so this
-    is all it takes to keep its window off the user's screen - including the
-    window the proxy itself opens when an upstream request comes back 401.
+    keeps Chromium off the user's screen. The login command can also run headless.
     """
     if not hidden_login_enabled():
-        log("hidden login disabled (UM_HIDDEN_LOGIN); the login window will be visible")
+        log("private desktop disabled (UM_HIDDEN_LOGIN); using headless sign-in")
         return {"ok": False, "disabled": True}
     if um_hidden_window is None:
         log("hidden login unavailable: scripts/um_hidden_window.py is missing")
@@ -508,45 +567,16 @@ def hidden_login_report() -> dict:
         state = "reused" if report.get("reused") else "started"
         log(f"login browser {state} on the hidden desktop (port {report.get('port')})")
     else:
-        log(f"hidden login window unavailable ({report.get('error')}); the window will be visible")
+        log(f"hidden desktop unavailable ({report.get('error')}); using headless sign-in")
     return report
-
-
-def release_hidden_login_window() -> None:
-    """Close the hidden browser so the next launch lands on the user's desktop."""
-    if um_hidden_window is None:
-        return
-    try:
-        report = um_hidden_window.stop_hidden_chrome(
-            profile=BROWSER_PROFILE, port_file=DEBUG_PORT_FILE, pid_file=HIDDEN_PID_FILE
-        )
-    except Exception as exc:
-        log(f"could not close the hidden login browser: {type(exc).__name__}: {exc}")
-        return
-    stopped = report.get("stopped") or []
-    if stopped:
-        log(f"closed the hidden login browser (pid {', '.join(map(str, stopped))})")
-
-
-def visible_prompt_allowed(now: float) -> bool:
-    try:
-        last = VISIBLE_PROMPT_FILE.stat().st_mtime
-    except OSError:
-        return True
-    return now - last >= VISIBLE_PROMPT_COOLDOWN
-
-
-def mark_visible_prompt(now: float) -> None:
-    if not write_atomic(VISIBLE_PROMPT_FILE, f"{int(now)}\n"):
-        log("could not record the visible login prompt")
 
 
 def attempt_login(timeout: int) -> bool:
     """One auto-login run, confirmed by the gateway rather than by the script."""
-    command = [python_executable(), "-B", str(SETUP_SCRIPT), "login", "--timeout", str(timeout)]
+    command = [python_executable(), "-B", str(SETUP_SCRIPT), "login", "--background", "--timeout", str(timeout)]
     log("token is due: running the auto-login script")
     try:
-        completed = login_process(command, timeout)
+        completed = login_process(command, timeout, cancel=takeover_requested)
     except (OSError, subprocess.TimeoutExpired) as exc:
         log(f"auto-login could not run: {type(exc).__name__}: {exc}")
         return False
@@ -571,30 +601,22 @@ def attempt_login(timeout: int) -> bool:
 
 
 def run_login(timeout: int) -> bool:
+    if takeover_requested():
+        raise LoginCancelled("visible login requested the login lock")
     if not SETUP_SCRIPT.exists():
         log(f"cannot renew: {SETUP_SCRIPT} is missing")
         return False
     if not debug_port_alive():
         close_stale_login_window()
-    hidden = bool(hidden_login_report().get("ok"))
+    hidden_login_report()
     if attempt_login(timeout):
         record_renewal(time.time())
+        try:
+            LOGIN_REQUIRED_FILE.unlink(missing_ok=True)
+        except OSError:
+            pass
         return True
-    if not hidden:
-        return False
-    # The hidden attempt failed. That is either a real failure or a sign-in only
-    # a human can finish (a Duo push, a changed password), and there is no way to
-    # tell them apart from here - so show the window, but not on every cycle.
-    if not visible_prompt_allowed(time.time()):
-        log("the hidden sign-in needs a human but a window was shown recently; "
-            f"waiting {int(VISIBLE_PROMPT_COOLDOWN // 60)} min before showing another")
-        return False
-    log("the hidden sign-in did not finish; showing the window so a human can complete it")
-    release_hidden_login_window()
-    mark_visible_prompt(time.time())
-    if attempt_login(timeout):
-        record_renewal(time.time())
-        return True
+    log("background sign-in did not finish")
     return False
 
 
@@ -626,14 +648,29 @@ def ensure_proxy(port: int = PROXY_PORT) -> bool:
     if proxy_healthy(port):
         return True
     # A failed /health does not mean the port is free. Preserve its listener.
-    try:
-        with socket.create_connection(("127.0.0.1", port), timeout=1):
-            log(f"port {port} is occupied but unhealthy; refusing to start a duplicate")
-            return False
-    except ConnectionRefusedError:
-        pass
-    except OSError:
-        log(f"cannot establish whether port {port} is free; deferring startup")
+    # After the machine wakes from sleep the loopback stack can answer neither
+    # a connection nor a refusal for a moment.  One such blip used to make the
+    # scheduled watchdog "defer startup" and leave the proxy down until DSH was
+    # restarted (2026-12-17 14:14 after a 7 h sleep).  Retry the probe a few
+    # times before giving up, and keep the exception text in the log.
+    transient = None
+    for attempt in range(3):
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=1):
+                log(f"port {port} is occupied but unhealthy; refusing to start a duplicate")
+                return False
+        except ConnectionRefusedError:
+            transient = None
+            break
+        except OSError as exc:
+            transient = exc
+            if attempt < 2:
+                time.sleep(0.4 * (attempt + 1))
+    if transient is not None:
+        log(
+            f"cannot establish whether port {port} is free "
+            f"({type(transient).__name__}: {transient}); deferring startup"
+        )
         return False
     if not SETUP_SCRIPT.exists():
         log(f"proxy is down and {SETUP_SCRIPT} is missing; cannot start it")
@@ -701,9 +738,15 @@ def main() -> int:
         renewed_at = last_renewal_time()
         if renewed_at is not None:
             print(f"renewed at : {local_time(renewed_at)} ({int((now - renewed_at) // 60)} min ago)")
+        shared = recovery_state.read_state(HOME)
+        next_retry = local_time(shared["nextAttemptAt"]) if shared["nextAttemptAt"] > now else "-"
+        print(f"campaign   : {shared['phase']} owner={shared['owner'] or '-'} "
+              f"attempt={shared['attempt']} generation={shared['generation']} next={next_retry}")
+        if shared["lastError"]:
+            print(f"last error : {shared['lastError']}")
         print(f"renew when : expired, less than {LEAD_SECONDS // 60} min left, "
               f"{MAX_TOKEN_AGE_SECONDS // 60} min after the last renewal, or the gateway rejects it")
-        print(f"login      : {'hidden desktop' if hidden_login_enabled() else 'visible window'} "
+        print(f"login      : {'hidden desktop' if hidden_login_enabled() else 'headless browser'} "
               "(UM_HIDDEN_LOGIN)")
         print(f"log file   : {LOG_FILE}")
         if um_logs is not None:
@@ -719,9 +762,22 @@ def main() -> int:
         print(f"gateway    : {probe_state} ({detail})")
         return 0 if probe_state == "ok" else (2 if probe_state == "rejected" else 3)
 
-    if not acquire_lock(time.time()):
+    if not acquire_lock(time.time(), quiet=True):
+        shared = recovery_state.read_state(HOME)
+        if recovery_state.active_campaign(shared):
+            remaining = max(0, int(shared.get("deadlineAt", 0) - time.time()))
+            log(
+                "recovery campaign already active "
+                f"(owner {shared.get('owner') or 'unknown'}, attempt {shared.get('attempt', 0)}, "
+                f"{remaining}s remaining); skipping this scheduled tick"
+            )
+            return 0
         log("another watchdog cycle is active or its lock is unavailable")
         return 1
+    if takeover_requested():
+        release_lock()
+        log("a visible login was requested; yielding this scheduled tick")
+        return 0
     try:
         return watchdog_cycle(args)
     finally:
@@ -745,57 +801,83 @@ def record_log_usage() -> None:
 def watchdog_cycle(args) -> int:
     tidy_logs()
     record_log_usage()
-    proxy_ok = ensure_proxy()
+    runtime = read_runtime(HOME)
+    if runtime.get("alwaysOn") is False:
+        proxy_ok = True
+    elif runtime:
+        proxy_ok = ensure_proxy(runtime["port"])
+    else:
+        proxy_ok = ensure_proxy()
     now = time.time()
     exp = token_expiry()
     renewed_at = last_renewal_time()
     state = describe(exp, now)
-    renewal_due = args.force or needs_renewal(exp, now, renewed_at)
-    probe_state, probe_detail = ("unknown", "not probed")
-    if not renewal_due:
-        # exp says "fine", but the gateway can disagree. Trust the gateway.
-        probe_state, probe_detail = gateway_check(read_token())
-        if probe_state == "rejected":
-            log(f"gateway rejected the token ({probe_detail}) even though the JWT says {state}")
-            renewal_due = True
+    probe_state, probe_detail = gateway_check(read_token())
+    if probe_state == "error" and not args.force:
+        log(f"gateway unavailable ({probe_detail}); postponing automatic login")
+        return 3
+    if not (args.force or probe_state == "rejected" or needs_renewal(exp, now, renewed_at)):
+        shared = recovery_state.read_state(HOME)
+        if shared.get("phase") != "idle" or shared.get("rejectedHash"):
+            recovery_state.mark_success(HOME, read_token())
+        return 0 if proxy_ok else 2
 
-    if not renewal_due:
-        if probe_state == "error":
-            age = int((now - renewed_at) // 60) if renewed_at is not None else None
-            if age is not None and now - renewed_at >= PROBE_ERROR_AGE_SECONDS:
-                log(
-                    f"gateway probe unavailable ({probe_detail}) but the last renewal was "
-                    f"{age} min ago; renewing anyway"
-                )
-                renewal_due = True
-            else:
-                log(f"gateway probe unavailable ({probe_detail}); leaving token unchanged")
-                return 3
-        else:
-            return 0 if proxy_ok else 2
-
-    wait = 0.0 if args.force else in_backoff(now)
+    shared = recovery_state.read_state(HOME)
+    shared_wait = 0.0
+    if not args.force and shared.get("phase") == "login_required":
+        if not shared.get("rejectedHash") or shared.get("rejectedHash") == recovery_state.token_hash(read_token()):
+            shared_wait = recovery_state.seconds_until(shared.get("nextAttemptAt"), now)
+    wait = 0.0 if args.force else max(in_backoff(now), shared_wait)
     if wait > 0:
         # int(wait // 60) printed "retrying in 0 min" for the last backoff cycle,
         # which reads like a retry that never came. Say seconds under a minute.
         delay = f"{int(wait // 60)} min" if wait >= 60 else f"{max(1, int(wait))}s"
         log(f"token is due ({state}) but the last attempt failed; retrying in {delay}")
-        return 1
+        return 0 if proxy_ok else 2
 
-    if probe_state == "unknown":
-        probe_state, probe_detail = gateway_check(read_token())
     log(f"token is due: {state}; gateway {probe_state} ({probe_detail})")
-    ok = run_login(args.timeout)
+    rejected_token = read_token()
+    recovery_state.begin_campaign(
+        HOME, owner="scheduled", rejected_token=rejected_token,
+        deadline_seconds=max(1, args.timeout) + 60,
+    )
+    try:
+        ok = run_login(args.timeout)
+    except LoginCancelled:
+        recovery_state.clear_active(HOME, error="manual_takeover")
+        log("visible login took over; yielded the scheduled sign-in")
+        return 0 if proxy_ok else 2
     if ok:
         fresh = token_expiry()
         log(f"auto-login finished: {describe(fresh, time.time())}")
+        recovery_state.mark_success(HOME, read_token())
+        try:
+            um_duo_trust.record(HOME, BROWSER_PROFILE)
+        except Exception:  # noqa: BLE001 - the reminder must not break a renewal
+            pass
+        try:
+            LOGIN_REQUIRED_FILE.unlink(missing_ok=True)
+        except OSError:
+            pass
         try:
             BACKOFF_FILE.unlink()
         except OSError:
             pass
         return 0 if proxy_ok else 2
+    current_state, current_detail = gateway_check(read_token(), attempts=1)
+    if current_state == "error":
+        recovery_state.clear_active(HOME, error="gateway_unavailable")
+        log(f"gateway became unavailable during login ({current_detail}); deferring without a login backoff")
+        return 3
+    if current_state == "rejected":
+        write_atomic(LOGIN_REQUIRED_FILE, f"{time.time()}\n")
     log("auto-login did not produce a usable token; backing off before the next attempt")
-    record_failure(time.time())
+    failed_at = time.time()
+    record_failure(failed_at)
+    recovery_state.mark_failure(
+        HOME, owner="scheduled", rejected_token=read_token(),
+        error="sign_in_failed", next_delay=FAIL_BACKOFF_SECONDS,
+    )
     return 1
 
 

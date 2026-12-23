@@ -61,13 +61,16 @@ import urllib.error
 import urllib.request
 from collections import Counter
 from contextlib import contextmanager, ExitStack
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from um_dsh_runtime import read_runtime
 
 HOME = pathlib.Path.home()
+UM_HOME = pathlib.Path(os.environ.get("UM_OPENCODE_HOME") or HOME / ".um-opencode")
 DEFAULT_PROFILE = HOME / ".dsh" / "profiles" / "desktop" / "cordis.patch.yml"
-DEFAULT_OPENCODE = HOME / ".um-opencode" / "opencode.json"
-DEFAULT_KEY = HOME / ".um-opencode" / "local-api-key"
-DEFAULT_LOG = HOME / ".um-opencode" / "um-models-sync.log"
-DEFAULT_TOKEN = HOME / ".um-opencode" / "upstream-token"
+DEFAULT_OPENCODE = UM_HOME / "opencode.json"
+DEFAULT_KEY = UM_HOME / "local-api-key"
+DEFAULT_LOG = UM_HOME / "um-models-sync.log"
+DEFAULT_TOKEN = UM_HOME / "upstream-token"
 UPSTREAM_BASE = "https://chat.genai.um.edu.mo"
 
 # Set to "gateway" when the catalog came straight from UM because the local
@@ -161,9 +164,8 @@ def fetch_catalog_direct(timeout: float = 15.0) -> list[dict]:
         raise SyncError("model endpoint returned invalid JSON") from exc
     except urllib.error.HTTPError as exc:
         exc.close()
-        raise SyncError(
-            f"the UM gateway answered HTTP {exc.code} (run scripts/um-renew.py --force if the token was rejected)"
-        ) from exc
+        detail = "the UM login token was rejected" if exc.code in (401, 403) else "the model catalog could not be retrieved"
+        raise SyncError(f"UM gateway HTTP {exc.code}: {detail}") from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         raise SyncError(f"neither the proxy nor the UM gateway is reachable: {exc}") from exc
     catalog = validate_catalog(payload, "UM gateway")
@@ -186,8 +188,20 @@ def fetch_catalog(base_url: str, api_key: str, timeout: float = 15.0) -> list[di
     except (ValueError, UnicodeError) as exc:
         raise SyncError("model endpoint returned invalid JSON") from exc
     except urllib.error.HTTPError as exc:
-        exc.close()
-        raise SyncError(f"the proxy answered HTTP {exc.code} for /v1/models (is the api key right?)") from exc
+        with exc:
+            try:
+                kind = json.loads(exc.read(4096)).get("error", {}).get("type")
+            except (OSError, ValueError, AttributeError):
+                kind = None
+        if kind == "um_session_renewing":
+            detail = "UM session renewal pending; retry shortly"
+        elif kind == "um_session_expired":
+            detail = "UM login is required"
+        elif exc.code in (401, 403):
+            detail = "proxy authorization was rejected"
+        else:
+            detail = "UM model catalog unavailable"
+        raise SyncError(f"proxy HTTP {exc.code}: {detail}") from exc
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         try:
             return fetch_catalog_direct(timeout)
@@ -266,6 +280,14 @@ def upstream_attachment_of(info: dict) -> bool | None:
     return any(capabilities.get(key) is True for key in keys)
 
 
+def upstream_vision_of(info: dict) -> bool | None:
+    info_block = info.get("info") if isinstance(info.get("info"), dict) else {}
+    meta = info_block.get("meta") if isinstance(info_block.get("meta"), dict) else {}
+    caps = meta.get("capabilities") if isinstance(meta.get("capabilities"), dict) else {}
+    vision = caps.get("vision")
+    return vision if type(vision) is bool else None
+
+
 def modalities_for(attachment: bool) -> list[str]:
     """DSH's ``input`` modalities: an image-capable model must declare ``image`` explicitly.
 
@@ -289,6 +311,7 @@ def metadata_for(model_id: str, registry: dict, info: dict, warnings: list[str])
     gateway_name = upstream_name_of(info)
     gateway_context = upstream_context_of(info)
     gateway_attachment = upstream_attachment_of(info)
+    gateway_vision = upstream_vision_of(info)
     known_names = {model_id.lower(), family(model_id).lower()}
     default_context = provider.get("defaultContextWindow", 131072)
     default_max = provider.get("defaultMaxTokens", 32768)
@@ -306,7 +329,7 @@ def metadata_for(model_id: str, registry: dict, info: dict, warnings: list[str])
             "tool_call": True,
             "temperature": True,
             "attachment": bool(gateway_attachment),
-            "input": modalities_for(bool(gateway_attachment)),
+            "input": modalities_for(gateway_vision is True),
             "nameSource": name_source,
             "ctxSource": "gateway" if gateway_context else "default",
         }
@@ -317,6 +340,7 @@ def metadata_for(model_id: str, registry: dict, info: dict, warnings: list[str])
         display, name_source = entry.get("display", model_id), "registry"
     context = gateway_context or int(entry.get("contextWindow", default_context))
     attachment = gateway_attachment if gateway_attachment is not None else bool(entry.get("attachment", False))
+    vision = entry.get("vision", gateway_vision if gateway_vision is not None else entry.get("attachment", False))
     return {
         "display": display,
         "contextWindow": context,
@@ -324,7 +348,7 @@ def metadata_for(model_id: str, registry: dict, info: dict, warnings: list[str])
         "tool_call": entry.get("tool_call", True),
         "temperature": entry.get("temperature", True),
         "attachment": attachment,
-        "input": modalities_for(attachment),
+        "input": modalities_for(vision is True),
         "nameSource": name_source,
         "ctxSource": "gateway" if gateway_context else "registry",
     }
@@ -422,6 +446,16 @@ def indent_of(line: str) -> int:
     return len(line) - len(line.lstrip(" "))
 
 
+def dsh_model(entry: dict) -> dict:
+    return {
+        "id": entry["id"],
+        "name": entry["display"],
+        "contextWindow": entry["contextWindow"],
+        "maxTokens": entry["maxTokens"],
+        "input": entry.get("input") or modalities_for(bool(entry.get("attachment", False))),
+    }
+
+
 def rebuild_dsh_models(lines: list[str], entries: list[dict], provider: str = "um-genai") -> tuple[list[str], list[str]]:
     changes: list[str] = []
     out = list(lines)
@@ -486,12 +520,12 @@ def rebuild_dsh_models(lines: list[str], entries: list[dict], provider: str = "u
     padding = " " * item_indent
     rebuilt: list[str] = []
     for entry in entries:
-        modalities = entry.get("input") or modalities_for(bool(entry.get("attachment", False)))
-        rebuilt.append(f"{padding}- id: {entry['id']}\n")
-        rebuilt.append(f"{padding}  name: {entry['display']}\n")
-        rebuilt.append(f"{padding}  contextWindow: {entry['contextWindow']}\n")
-        rebuilt.append(f"{padding}  maxTokens: {entry['maxTokens']}\n")
-        rebuilt.append(f"{padding}  input: [{', '.join(modalities)}]\n")
+        model = dsh_model(entry)
+        rebuilt.append(f"{padding}- id: {model['id']}\n")
+        rebuilt.append(f"{padding}  name: {model['name']}\n")
+        rebuilt.append(f"{padding}  contextWindow: {model['contextWindow']}\n")
+        rebuilt.append(f"{padding}  maxTokens: {model['maxTokens']}\n")
+        rebuilt.append(f"{padding}  input: [{', '.join(model['input'])}]\n")
     out[start:end] = rebuilt
     changes.append(f"rebuilt {len(entries)} model entries under '{provider}: models'")
 
@@ -675,6 +709,7 @@ def main() -> int:
     mode.add_argument("--apply", action="store_true", help="rewrite the configs")
     mode.add_argument("--auto", action="store_true", help="rewrite only when there is drift, stay quiet otherwise")
     mode.add_argument("--check", action="store_true", help="read-only drift check (this is already the default; the flag is accepted for scripts)")
+    mode.add_argument("--catalog-json", action="store_true", help="return validated DSH models without editing a profile")
     parser.add_argument("--target", default="both", choices=["both", "dsh", "opencode"])
     parser.add_argument("--profile", type=pathlib.Path, default=DEFAULT_PROFILE)
     parser.add_argument("--opencode", type=pathlib.Path, default=DEFAULT_OPENCODE)
@@ -684,26 +719,52 @@ def main() -> int:
     parser.add_argument("--log", type=pathlib.Path, default=DEFAULT_LOG)
     args = parser.parse_args()
 
+    try:
+        return run_sync(args)
+    except (OSError, SyncError) as exc:
+        save_sync_status(args, "failed", str(exc))
+        raise
+
+
+def save_sync_status(args, state, reason=None):
+    if args.auto or args.apply:
+        try:
+            status = {"state": state, "reason": reason, "checkedAt": int(time.time() * 1000)}
+            write_text(args.log.with_suffix(".status.json"), json.dumps(status, ensure_ascii=False))
+        except OSError:
+            pass
+
+
+def run_sync(args):
     quiet = args.auto
     log_file = args.log if (args.apply or args.auto) else None
     registry = load_registry(args.registry)
-    base_url = args.base_url or registry.get("provider", {}).get("baseURL", "http://127.0.0.1:8788/v1")
-    api_key = read_api_key(args.api_key_file)
+    runtime = read_runtime(args.api_key_file.parent)
+    runtime_url = f"http://127.0.0.1:{runtime['port']}/v1" if runtime else None
+    base_url = args.base_url or runtime_url or registry.get("provider", {}).get("baseURL", "http://127.0.0.1:8788/v1")
 
     try:
-        catalog = fetch_catalog(base_url, api_key)
+        api_key = read_api_key(args.api_key_file)
+        if args.auto and runtime.get("alwaysOn") is False:
+            catalog = fetch_catalog_direct()
+        else:
+            catalog = fetch_catalog(base_url, api_key)
     except SyncError as exc:
+        save_sync_status(args, "failed", str(exc))
         if args.auto:
             log(f"skipped: {exc}", log_file)
-            return 0
+            return 2
         log(f"error: {exc}", log_file)
         return 2
 
-    if CATALOG_SOURCE != "proxy":
+    if CATALOG_SOURCE != "proxy" and not args.catalog_json:
         log("the proxy was asleep; compared against the UM gateway directly", log_file)
 
     warnings: list[str] = []
     entries = entries_for(catalog, registry, warnings)
+    if args.catalog_json:
+        print(json.dumps([dsh_model(entry) for entry in entries]))
+        return 0
     upstream = [entry["id"] for entry in entries]
     for warning in warnings:
         log(f"warning: {warning}", log_file)
@@ -726,6 +787,7 @@ def main() -> int:
     for failure in failures:
         log(f"verify: {failure}", log_file)
     if failures:
+        save_sync_status(args, "failed", "Catalog validation failed")
         log(f"verification failed ({len(failures)} problem(s)); nothing was written", log_file)
         return 5
     if not quiet:
@@ -733,6 +795,7 @@ def main() -> int:
 
     drift = [plan for plan in plans if plan[1] != plan[3]]
     if not drift:
+        save_sync_status(args, "in_sync")
         if not quiet:
             log(f"in sync: {', '.join(entry['id'] for entry in entries)}", log_file)
         return 0
@@ -747,6 +810,11 @@ def main() -> int:
 
     apply_plans(drift, log_file)
     log("applied; restart the DSH host so the model picker reloads the new ids", log_file)
+    save_sync_status(args, "updated")
+    if args.auto:
+        # A scheduled update is a success; exit 20 is only meaningful for the
+        # manual --apply workflow and looks like a failure in Task Scheduler.
+        return 0
     return 20
 
 

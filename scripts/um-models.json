@@ -36,6 +36,7 @@
     },
     "gpt-oss-120b": {
       "display": "GPT-OSS 120B (UM)",
+      "vision": false,
       "contextWindow": 32768,
       "maxTokens": 8192,
       "tool_call": true,

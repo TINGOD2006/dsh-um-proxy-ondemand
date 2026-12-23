@@ -1,6 +1,7 @@
 import argparse
 import io
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -8,6 +9,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from contextlib import ExitStack
 from scripts_stability import ROOT, renew, jwt
+import um_recovery_state as recovery_state
 
 REAL_ENSURE = renew.ensure_proxy
 
@@ -24,6 +26,9 @@ class RenewalStability(unittest.TestCase):
             # 於是「距上次成功續期超過 25 分鐘」時這組測試會突然開始登入，
             # 通過與否取決於上一次真實續期是多久以前。
             'LAST_SUCCESS_FILE': self.root / 'last-success',
+            'LOGIN_REQUIRED_FILE': self.root / 'login-required',
+            'TAKEOVER_FILE': self.root / 'takeover',
+            'BROWSER_PROFILE': self.root / 'browser-profile',
         }.items():
             self.stack.enter_context(patch.object(renew, name, value))
         self.stack.enter_context(patch.object(renew, 'log'))
@@ -61,6 +66,19 @@ class RenewalStability(unittest.TestCase):
             self.assertEqual(renew.main(), 0)
         self.login.assert_called_once()
 
+    def test_age_based_renewal_waits_when_the_gateway_has_no_healthy_backend(self):
+        self.gateway.return_value = ('error', 'HTTP 503')
+        with patch.object(renew, 'last_renewal_time', return_value=time.time() - 1800):
+            self.assertEqual(renew.main(), 3)
+        self.login.assert_not_called()
+        self.assertFalse(renew.BACKOFF_FILE.exists())
+
+    def test_gateway_failure_during_login_does_not_start_login_backoff(self):
+        self.gateway.side_effect = [('rejected', 'HTTP 401'), ('error', 'HTTP 503')]
+        self.login.return_value = False
+        self.assertEqual(renew.main(), 3)
+        self.assertFalse(renew.BACKOFF_FILE.exists())
+
     def test_frozen_iat_alone_does_not_trigger_a_login(self):
         # A re-login for the same session returns the same token, so `iat` never
         # advances; keying the age rule on it made the watchdog log in (and pop a
@@ -75,8 +93,50 @@ class RenewalStability(unittest.TestCase):
         self.gateway.return_value = ('rejected', 'mock 401')
         self.assertEqual(renew.main(), 1)
         self.assertTrue(renew.BACKOFF_FILE.exists())
-        self.assertEqual(renew.main(), 1)
+        self.assertTrue(renew.LOGIN_REQUIRED_FILE.exists())
+        shared = recovery_state.read_state(self.root)
+        self.assertEqual(shared["phase"], "login_required")
+        self.assertEqual(shared["owner"], "scheduled")
+        self.assertIn("sign_in_failed", shared["lastError"])
+        self.assertGreater(shared["nextAttemptAt"], time.time())
+        # 退避期間跳過是正常狀態，Task Scheduler 不該留下失敗的 Last Result。
+        self.assertEqual(renew.main(), 0)
         self.assertEqual(self.login.call_count, 1)
+
+    def test_active_external_campaign_makes_scheduled_tick_successful_skip(self):
+        self.assertTrue(renew.acquire_lock(time.time()))
+        try:
+            recovery_state.begin_campaign(
+                self.root, owner="proxy", rejected_token="fake",
+                deadline_seconds=120, attempt=1,
+            )
+            self.assertEqual(renew.main(), 0)
+            self.ensure.assert_not_called()
+            self.gateway.assert_not_called()
+            self.login.assert_not_called()
+        finally:
+            renew.release_lock()
+
+    def test_successful_cycle_publishes_shared_success_generation(self):
+        self.gateway.return_value = ("rejected", "mock 401")
+        self.assertEqual(renew.main(), 0)
+        self.login.assert_called_once()
+        shared = recovery_state.read_state(self.root)
+        self.assertEqual(shared["phase"], "idle")
+        self.assertEqual(shared["owner"], "")
+        self.assertEqual(shared["rejectedHash"], "")
+        self.assertEqual(shared["generation"], 1)
+        self.assertGreater(shared["lastSuccessAt"], 0)
+        self.assertFalse(renew.LOGIN_REQUIRED_FILE.exists())
+
+    def test_shared_next_attempt_blocks_login_even_without_legacy_backoff_file(self):
+        self.gateway.return_value = ("rejected", "mock 401")
+        recovery_state.mark_failure(
+            self.root, owner="scheduled", rejected_token="fake",
+            error="sign_in_failed", next_delay=300,
+        )
+        self.assertEqual(renew.main(), 0)
+        self.login.assert_not_called()
 
     def test_bad_backoff_and_clock_rollback_do_not_block_indefinitely(self):
         now = time.time()
@@ -95,6 +155,31 @@ class RenewalStability(unittest.TestCase):
         with patch.object(renew, 'proxy_healthy', return_value=False), patch.object(renew.socket, 'create_connection', return_value=io.BytesIO()), patch.object(renew.subprocess, 'Popen') as spawn:
             self.assertFalse(REAL_ENSURE())
             spawn.assert_not_called()
+
+    def test_transient_wakeup_probe_error_is_retried_before_spawning(self):
+        process = Mock(returncode=2)
+        process.poll.return_value = 2
+        with patch.object(renew, 'proxy_healthy', return_value=False), \
+                patch.object(renew.socket, 'create_connection',
+                             side_effect=[OSError('network stack still waking'), ConnectionRefusedError]) as connect, \
+                patch.object(renew.time, 'sleep'), \
+                patch.object(Path, 'exists', return_value=True), \
+                patch.object(renew.subprocess, 'Popen', return_value=process) as spawn, \
+                patch.object(renew, 'log'):
+            self.assertFalse(REAL_ENSURE())
+        self.assertEqual(connect.call_count, 2)
+        spawn.assert_called_once()
+
+    def test_permanent_port_probe_error_defers_with_the_exception_detail(self):
+        with patch.object(renew, 'proxy_healthy', return_value=False), \
+                patch.object(renew.socket, 'create_connection', side_effect=OSError('socket stack unavailable')) as connect, \
+                patch.object(renew.time, 'sleep'), \
+                patch.object(renew, 'log') as logged, \
+                patch.object(renew.subprocess, 'Popen') as spawn:
+            self.assertFalse(REAL_ENSURE())
+        self.assertEqual(connect.call_count, 3)
+        spawn.assert_not_called()
+        self.assertIn('OSError: socket stack unavailable', logged.call_args.args[0])
 
     def test_early_exit_does_not_wait_for_startup_timeout(self):
         process = Mock(returncode=2)
@@ -120,6 +205,30 @@ class RenewalStability(unittest.TestCase):
                 renew.login_process(['fake'], 1)
         process.kill.assert_called_once()
         self.assertEqual(process.wait.call_count, 2)
+
+    def test_login_process_cancel_kills_the_child_and_raises_login_cancelled(self):
+        started = time.monotonic()
+
+        def cancelling():
+            return time.monotonic() - started > 0.3
+
+        with self.assertRaises(renew.LoginCancelled):
+            renew.login_process(
+                [sys.executable, '-B', '-c', 'import time; time.sleep(30)'],
+                5, cancel=cancelling,
+            )
+        self.assertLess(time.monotonic() - started, 8)
+
+    def test_visible_login_takeover_cancels_scheduled_login_without_backoff(self):
+        self.gateway.return_value = ('rejected', 'mock 401')
+        self.login.side_effect = renew.LoginCancelled('visible login waiting')
+        self.assertEqual(renew.main(), 0)
+        shared = recovery_state.read_state(self.root)
+        self.assertEqual(shared['phase'], 'login_required')
+        self.assertEqual(shared['lastError'], 'manual_takeover')
+        self.assertFalse(renew.BACKOFF_FILE.exists())
+        self.assertFalse(renew.LOGIN_REQUIRED_FILE.exists())
+        self.login.assert_called_once()
 
     def test_login_output_tail_is_bounded(self):
         def spawn(*args, **kwargs):
@@ -161,15 +270,13 @@ class LoginWindowStability(unittest.TestCase):
         self.addCleanup(self.stack.close)
         for name, value in {
             'SETUP_SCRIPT': Path('C:/nope/um_opencode_setup.py'),
-            'VISIBLE_PROMPT_FILE': Path('C:/nope/visible-prompt'),
             'LAST_SUCCESS_FILE': Path('C:/nope/last-success'),
+            'TAKEOVER_FILE': Path('C:/nope/takeover'),
         }.items():
             self.stack.enter_context(patch.object(renew, name, value))
         self.stack.enter_context(patch.object(Path, 'exists', return_value=True))
         self.stack.enter_context(patch.object(renew, 'debug_port_alive', return_value=True))
         self.stack.enter_context(patch.object(renew, 'log'))
-        self.release = self.stack.enter_context(patch.object(renew, 'release_hidden_login_window'))
-        self.mark = self.stack.enter_context(patch.object(renew, 'mark_visible_prompt'))
         self.record = self.stack.enter_context(patch.object(renew, 'record_renewal'))
 
     def attempt(self, results):
@@ -183,34 +290,28 @@ class LoginWindowStability(unittest.TestCase):
         attempt = self.attempt([True])
         self.assertTrue(renew.run_login(5))
         self.assertEqual(attempt.call_count, 1)
-        self.release.assert_not_called()
-        self.mark.assert_not_called()
         self.record.assert_called_once()
 
-    def test_failed_hidden_login_shows_one_window_and_retries(self):
+    def test_failed_hidden_login_does_not_launch_a_visible_retry(self):
         self.hidden(True)
-        self.stack.enter_context(patch.object(renew, 'visible_prompt_allowed', return_value=True))
-        attempt = self.attempt([False, True])
-        self.assertTrue(renew.run_login(5))
-        self.assertEqual(attempt.call_count, 2)
-        self.release.assert_called_once()
-        self.mark.assert_called_once()
-
-    def test_the_visible_retry_respects_its_cooldown(self):
-        self.hidden(True)
-        self.stack.enter_context(patch.object(renew, 'visible_prompt_allowed', return_value=False))
         attempt = self.attempt([False])
         self.assertFalse(renew.run_login(5))
         self.assertEqual(attempt.call_count, 1)
-        self.release.assert_not_called()
-        self.mark.assert_not_called()
+        self.record.assert_not_called()
 
     def test_without_a_hidden_browser_there_is_no_retry(self):
         self.hidden(False)
         attempt = self.attempt([False])
         self.assertFalse(renew.run_login(5))
         self.assertEqual(attempt.call_count, 1)
-        self.release.assert_not_called()
+
+    def test_watchdog_always_passes_background_to_the_login_process(self):
+        completed = subprocess.CompletedProcess([], 0, stdout=b"")
+        with patch.object(renew, 'login_process', return_value=completed) as login, \
+             patch.object(renew, 'gateway_check', return_value=('ok', 'HTTP 200')):
+            self.assertTrue(renew.attempt_login(5))
+        self.assertIn('--background', login.call_args.args[0])
+        self.assertTrue(callable(login.call_args.kwargs.get('cancel')))
 
 
 if __name__ == '__main__':

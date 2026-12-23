@@ -16,11 +16,13 @@ from __future__ import annotations
 import argparse
 import atexit
 import base64
+from concurrent.futures import Future, TimeoutError as FutureTimeout
 import datetime as dt
 from functools import cache
 import hashlib
 import http.client
 import json
+import math
 import os
 import pathlib
 import re
@@ -42,10 +44,18 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 
-UPSTREAM = "https://chat.genai.um.edu.mo"
-CHAT_HOST = urllib.parse.urlsplit(UPSTREAM).hostname or "chat.genai.um.edu.mo"
+UPSTREAM = os.environ.get("UM_UPSTREAM_BASE", "https://chat.genai.um.edu.mo").rstrip("/")
+_UPSTREAM_URL = urllib.parse.urlsplit(UPSTREAM)
+UPSTREAM_SCHEME = (_UPSTREAM_URL.scheme or "https").lower()
+CHAT_HOST = _UPSTREAM_URL.hostname or "chat.genai.um.edu.mo"
+UPSTREAM_PORT = _UPSTREAM_URL.port or (443 if UPSTREAM_SCHEME == "https" else 80)
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
+# The on-demand DSH plugin runs the proxy on 8788. DEFAULT_PORT stays 8787 for
+# the classic CLI flow, so status/stop must look for whichever one is alive
+# instead of assuming: "setup status" used to report "stopped" for a healthy
+# 8788 proxy, and "stop" left it running.
+ON_DEMAND_PORT = 8788
 INSTALL_DIR = pathlib.Path(
     os.environ.get("UM_OPENCODE_HOME") or (pathlib.Path.home() / ".um-opencode")
 )
@@ -55,7 +65,86 @@ CONFIG_FILE = INSTALL_DIR / "opencode.json"
 PID_FILE = INSTALL_DIR / "proxy.pid"
 LOG_FILE = INSTALL_DIR / "proxy.log"
 AUTO_REFRESH_SECONDS = float(os.environ.get("UM_AUTO_REFRESH_SECONDS", "300"))
+# A long reasoning turn may not emit its first token for a while. DSH aborts a
+# silent stream at its own streamIdleTimeoutMs (30 min, configured by the
+# plugin's provider defaults); keep the local proxy's socket a little longer so
+# DSH gets to raise that clean timeout before the socket drops underneath it.
+UPSTREAM_READ_TIMEOUT_SECONDS = max(
+    60.0, float(os.environ.get("UM_UPSTREAM_READ_TIMEOUT_SECONDS", "2100"))
+)
 SCRIPT_FILE = INSTALL_DIR / "um_opencode_setup.py"
+
+
+def _build_stamp() -> str:
+    """Hash of this file, so a health check can spot a proxy running older code.
+
+    The running proxy keeps the objects it loaded at start, so editing this file
+    does nothing until it restarts. On 2026-10-25 a patched login-window fix
+    looked "broken" only because pid 19224 still served the previous build;
+    exposing a build id makes that visible instead of mysterious.
+    """
+    try:
+        return hashlib.sha256(SCRIPT_FILE.read_bytes()).hexdigest()[:12]
+    except OSError:
+        return "unknown"
+
+
+PROXY_BUILD = _build_stamp()
+LOG_ROTATE_BYTES = 8 * 1024 * 1024
+
+
+def rotate_log(path: pathlib.Path = LOG_FILE, max_bytes: int = LOG_ROTATE_BYTES) -> str | None:
+    """Roll proxy.log over once it passes max_bytes; returns the backup path."""
+    try:
+        if not path.exists() or path.stat().st_size <= max_bytes:
+            return None
+        backup = path.with_name(path.name + ".1")
+        path.replace(backup)
+        return str(backup)
+    except OSError:
+        return None
+
+
+def proxy_process_pids() -> list[int]:
+    """Find python processes actually running ``um_opencode_setup.py serve``.
+
+    The PID file is written before the port is bound, so a failed start leaves a
+    dead pid behind and ``stop`` then reports "not running" while a live proxy
+    keeps the port. Looking the process up by command line instead makes stop
+    trustworthy.
+    """
+    if not IS_WINDOWS:
+        try:
+            listed = subprocess.run(
+                ["ps", "-eo", "pid=,args="], capture_output=True, text=True, timeout=30
+            ).stdout
+        except (OSError, subprocess.SubprocessError):
+            return []
+        found: list[int] = []
+        for row in listed.splitlines():
+            parts = row.strip().split(None, 1)
+            if len(parts) == 2 and "um_opencode_setup.py" in parts[1] and " serve" in parts[1]:
+                if parts[0].isdigit():
+                    found.append(int(parts[0]))
+        return found
+    script = (
+        "$ErrorActionPreference='SilentlyContinue'; "
+        "Get-CimInstance Win32_Process -Filter \"Name='python.exe' OR Name='pythonw.exe'\" | "
+        "Where-Object { $_.CommandLine -like '*um_opencode_setup.py*' -and "
+        "$_.CommandLine -like '* serve*' } | Select-Object -ExpandProperty ProcessId"
+    )
+    try:
+        output = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [int(row) for row in output.stdout.split() if row.strip().isdigit()]
+
 BIN_DIR = INSTALL_DIR / "bin"
 LAUNCHER = BIN_DIR / "um-opencode"
 LAUNCHER_CMD = BIN_DIR / "um-opencode.cmd"
@@ -63,10 +152,6 @@ BROWSER_PROFILE_DIR = INSTALL_DIR / "browser-profile"
 DEBUG_PORT_FILE = INSTALL_DIR / "browser-debug-port"
 
 IS_WINDOWS = os.name == "nt"
-# Console-subsystem children (icacls, tasklist, powershell, taskkill) open a fresh
-# *visible* console window when the parent has none (e.g. the pythonw proxy), which
-# shows up as a cmd/Terminal window flashing on a timer.
-CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if IS_WINDOWS else 0
 
 WINDOWS_BROWSER_EXES = (
     ("Chrome", "chrome.exe", ("Google/Chrome/Application",)),
@@ -177,7 +262,7 @@ def harden_windows_acl(path: pathlib.Path) -> None:
             capture_output=True,
             timeout=30,
             check=False,
-            creationflags=CREATE_NO_WINDOW,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError):
         pass
@@ -479,7 +564,7 @@ def probe_um_token(token: str) -> bool | None:
         models = payload.get("data") or payload.get("models") or []
     else:
         models = []
-    return bool(models)
+    return True if models else None
 
 
 def locate_browser_executable(exe_name: str, subdirectories: tuple[str, ...]) -> pathlib.Path | None:
@@ -744,44 +829,42 @@ def existing_debug_port(any_page: bool = False) -> int | None:
     return port if chat_page_target(port) else None
 
 
-def launch_debug_browser(port: int, *, headless: bool) -> subprocess.Popen[bytes] | None:
-    """Start Chrome/Edge against the private UM profile with a DevTools port.
-
-    *headless* is for the automatic sign-in: there is nothing for a human to look
-    at, and a window that is opened anyway stays on screen forever. The visible
-    variant exists only for the by-hand fallback, where someone has to approve a
-    two-factor prompt.
-    """
-    found = find_debug_browser(None)
-    if not found:
-        return None
-    command = [
-        str(found[1]),
-        f"--remote-debugging-port={port}",
-        f"--user-data-dir={BROWSER_PROFILE_DIR}",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--disable-session-crashed-bubble",
-    ]
-    if headless:
-        command.extend(["--headless=new", "--disable-gpu"])
-    else:
-        command.extend(["--new-window", "--start-maximized"])
-    command.append(f"{UPSTREAM}/")
-    creation_flags = 0
-    if IS_WINDOWS:
-        creation_flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+def debug_port_alive(port: int) -> bool:
+    """True when the DevTools endpoint on *port* still answers."""
     try:
-        return subprocess.Popen(
-            command,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=creation_flags,
-            close_fds=True,
-        )
+        return bool(devtools_targets(port, timeout=1.5))
+    except (OSError, ValueError):
+        return False
+
+
+def clear_stale_debug_port() -> None:
+    """Forget a recorded debug port that no longer answers.
+
+    A port left behind by a crashed Chrome otherwise makes later attempts trust a
+    dead endpoint, and no login window is opened at all.
+    """
+    try:
+        port = int(DEBUG_PORT_FILE.read_text(encoding="utf-8").strip())
+    except (FileNotFoundError, ValueError, OSError):
+        return
+    if debug_port_alive(port):
+        return
+    try:
+        DEBUG_PORT_FILE.unlink()
     except OSError:
+        pass
+
+
+def first_page_target(port: int) -> dict[str, Any] | None:
+    """The first regular page target, so the visible window can be driven."""
+    try:
+        targets = devtools_targets(port)
+    except (OSError, ValueError):
         return None
+    for item in targets:
+        if item.get("type") == "page" and item.get("webSocketDebuggerUrl"):
+            return item
+    return None
 
 
 def capture_token_via_devtools(
@@ -915,7 +998,7 @@ def stop_process_tree(pid: int) -> None:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             check=False,
-            creationflags=CREATE_NO_WINDOW,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         return
     try:
@@ -1029,8 +1112,47 @@ def silent_token_capture(
     return None
 
 
+WATCHDOG_FAST_SECONDS = float(os.environ.get("UM_WATCHDOG_FAST_SECONDS", "60"))
+WATCHDOG_FAST_WINDOW = float(os.environ.get("UM_WATCHDOG_FAST_WINDOW", "1800"))
+
+
+def token_seconds_left(token: str) -> float | None:
+    """Seconds until the UM JWT expires, or None when the claim cannot be read."""
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    payload = parts[1]
+    payload += "=" * ((4 - len(payload) % 4) % 4)
+    try:
+        data = json.loads(base64.urlsafe_b64decode(payload.encode("ascii", "ignore")))
+        return float(data["exp"]) - time.time()
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def watchdog_interval(interval: float, seconds_left: float | None) -> float:
+    """Probe faster once the token is near expiry, so a rejected-token window stays short.
+
+    The watchdog only notices an expired token at its next probe, so the old fixed
+    300s rhythm could let a dead session serve 401s for up to five minutes. Once the
+    token has less than `WATCHDOG_FAST_WINDOW` (30 min) left we probe every
+    `WATCHDOG_FAST_SECONDS` (60s) instead; far from expiry the slow rhythm is kept so
+    the proxy still costs almost nothing while idle.
+    """
+    if seconds_left is None:
+        return interval
+    if seconds_left <= WATCHDOG_FAST_WINDOW:
+        return min(interval, WATCHDOG_FAST_SECONDS)
+    return interval
+
+
 def token_watchdog(interval: float) -> None:
-    """Keep the UM token fresh so an expired session never reaches the user."""
+    """Keep the UM token fresh so an expired session never reaches the user.
+
+    Detection stays on this thread; the interactive sign-in runs on a worker.
+    An HTTP request that arrives during the sign-in gets a fast 503 instead of
+    blocking its handler (and DSH's retry loop) for minutes.
+    """
     delay = 20.0  # check soon after startup, then settle into the normal rhythm
     while True:
         time.sleep(delay)
@@ -1041,6 +1163,7 @@ def token_watchdog(interval: float) -> None:
             continue
         if not token:
             continue
+        delay = watchdog_interval(interval, token_seconds_left(token))
         try:
             state = probe_um_token(token)
         except Exception:  # noqa: BLE001 - a watchdog must never die
@@ -1048,40 +1171,90 @@ def token_watchdog(interval: float) -> None:
         if state is not False:
             continue
         stamp = time.strftime("%d/%b/%Y %H:%M:%S")
-        print(f"[{stamp}] UM token was rejected; trying a silent refresh...", flush=True)
         try:
-            renewed = renew_token_once(cooldown=240.0)
+            status, _future = request_token_renewal(token, cooldown=BACKGROUND_RENEW_COOLDOWN)
         except Exception:  # noqa: BLE001 - a watchdog must never die
-            renewed = False
-        stamp = time.strftime("%d/%b/%Y %H:%M:%S")
-        if renewed:
-            print(f"[{stamp}] token refreshed automatically.", flush=True)
-        else:
-            print(
-                f"[{stamp}] automatic re-login failed (no stored credentials, a rejected "
-                "password, or a two-factor prompt nobody approved). Opening the login window "
-                "so you can sign in by hand.",
-                flush=True,
-            )
-            try:
-                open_login_window()
-            except Exception:  # noqa: BLE001 - a watchdog must never die
-                pass
+            continue
+        if status == "started":
+            print(f"[{stamp}] UM token was rejected; background sign-in started.", flush=True)
 
 
 _TOKEN_LOCK = threading.Lock()
-_last_renew_attempt = 0.0
-_last_login_prompt = 0.0
+_renewal: Future[bool | None] | None = None
+_renewal_token: str | None = None
+_last_renew_attempt: float | None = None
+_login_needed_at: float | None = None
+_terminal_token: str | None = None
+_terminal_at: float | None = None
+_campaign_started_at: float | None = None
+_campaign_deadline: float | None = None
+_campaign_deadline_epoch: float | None = None
+_campaign_attempt = 0
+_last_renewal_error: str | None = None
+# None = never prompted in this process. 0.0 must not be used as the sentinel:
+# time.monotonic() is the machine uptime on Windows, so 0.0 makes the first
+# LOGIN_PROMPT_COOLDOWN seconds after boot look like "prompted just now".
+_last_login_prompt: float | None = None
 RENEW_COOLDOWN = 60.0
+# After a whole campaign ends without a verified token, retries from the same
+# conversational request stop (DSH gets 401). A fresh user turn may trigger
+# another campaign after this short terminal cooldown; the background watchdog
+# waits longer so it does not repeatedly open Duo prompts.
+REQUEST_TERMINAL_COOLDOWN = 30.0
+BACKGROUND_RENEW_COOLDOWN = 240.0
+RENEW_WAIT_SECONDS = 240.0
+RENEW_RETRY_AFTER_SECONDS = 3
+
+
+def _env_seconds(name: str, default: float) -> float:
+    try:
+        value = float(os.environ.get(name, str(default)))
+    except (TypeError, ValueError):
+        return float(default)
+    return value if math.isfinite(value) and value > 0 else float(default)
+
+
+# One recovery campaign spans the whole ~3-minute DSH retry window. Within it we
+# use shorter sign-in attempts (so a transient browser error does not consume
+# the entire budget) separated by short waits. Silent local-storage capture runs
+# once first because it is cheap and needs no new sign-in.
+CAMPAIGN_BUDGET_SECONDS = _env_seconds("UM_RECOVERY_WINDOW_SECONDS", 180.0)
+RECOVERY_SILENT_SECONDS = _env_seconds("UM_RECOVERY_SILENT_SECONDS", 15.0)
+RECOVERY_LOGIN_SECONDS = _env_seconds("UM_RECOVERY_LOGIN_SECONDS", 75.0)
+RECOVERY_RETRY_DELAYS = (3.0, 6.0, 10.0)
+RENEW_LOCK_FILE = INSTALL_DIR / "renew-watchdog.lock"
+TAKEOVER_FILE = INSTALL_DIR / "renew-watchdog.takeover"
+RENEW_SUCCESS_FILE = INSTALL_DIR / "renew-watchdog.last-success"
+LOGIN_REQUIRED_FILE = INSTALL_DIR / "renew-watchdog.login-required"
 LOGIN_PROMPT_COOLDOWN = 600.0
-# The UM gateway answers 502/503/504 when its own model backend is unreachable,
-# which usually clears within seconds. Retry those before reporting a failure.
+SHARED_STATE_NAME = "renew-watchdog.state.json"
+_SHARED_STATE_DEFAULTS: dict[str, Any] = {
+    "version": 1,
+    "generation": 0,
+    "phase": "idle",
+    "owner": "",
+    "rejectedHash": "",
+    "campaignStartedAt": 0.0,
+    "deadlineAt": 0.0,
+    "attempt": 0,
+    "lastAttemptAt": 0.0,
+    "lastFinishedAt": 0.0,
+    "nextAttemptAt": 0.0,
+    "lastSuccessAt": 0.0,
+    "lastError": "",
+}
+SESSION_RENEWING_MESSAGE = (
+    "[um_session_renewing] UM session renewal is running in the background. Retry shortly."
+)
+# Transient upstream answers for non-DSH callers. DSH sets
+# X-UM-Retry-Owner: dsh on chat POSTs and owns the retry loop (3 s x 60), so
+# the proxy never multiplies those attempts; GET model lookups and other
+# clients still get three bounded retries here.
 UPSTREAM_RETRY_DELAYS = (1.0, 3.0, 6.0)
 UPSTREAM_RETRY_STATUSES = (502, 503, 504)
 SESSION_EXPIRED_MESSAGE = (
-    "UM session expired and could not be renewed automatically. A private login window "
-    "was opened: sign in at https://chat.genai.um.edu.mo/ there and the proxy recovers "
-    f'by itself. Manual alternative: python "{SCRIPT_FILE}" refresh'
+    "UM session expired and needs sign-in. Approve Duo if requested, or manually run "
+    f'python "{SCRIPT_FILE}" refresh and then retry the request.'
 )
 
 
@@ -1092,70 +1265,654 @@ def current_token() -> str:
         return ""
 
 
-def renew_token_once(cooldown: float = RENEW_COOLDOWN) -> bool:
-    """Renew the UM token at most once per cooldown.
+def shared_state_path() -> pathlib.Path:
+    """One state document for proxy, scheduled watchdog and manual login.
 
-    Returns True when a valid token is in place, so a caller that arrived while
-    another thread was already renewing can simply retry its request.
+    Derived from RENEW_LOCK_FILE's directory so tests that isolate the lock in
+    a temporary home automatically isolate the state file too.
     """
-    global _last_renew_attempt
-    with _TOKEN_LOCK:
-        now = time.monotonic()
-        if now - _last_renew_attempt < cooldown:
-            return probe_um_token(current_token()) is True
-        _last_renew_attempt = now
-    fresh = silent_token_capture(headless=True, timeout=25.0)
-    if not fresh:
-        # The private profile lost its UM cookies: sign in again with the stored
-        # credentials (this is where a Duo approval may need a human).
-        fresh = auto_login()
-    if not fresh:
+    return RENEW_LOCK_FILE.parent / SHARED_STATE_NAME
+
+
+def _finite_epoch(value: Any) -> float:
+    if type(value) in (int, float) and math.isfinite(value) and value >= 0:
+        return float(value)
+    return 0.0
+
+
+def read_shared_state() -> dict[str, Any]:
+    state = dict(_SHARED_STATE_DEFAULTS)
+    try:
+        raw = json.loads(shared_state_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return state
+    if not isinstance(raw, dict):
+        return state
+    generation = raw.get("generation")
+    if type(generation) is int and generation >= 0:
+        state["generation"] = generation
+    attempt = raw.get("attempt")
+    if type(attempt) is int and attempt >= 0:
+        state["attempt"] = attempt
+    if raw.get("phase") in {"idle", "renewing", "login_required"}:
+        state["phase"] = raw["phase"]
+    if raw.get("owner") in {"proxy", "scheduled", "manual", ""}:
+        state["owner"] = raw["owner"]
+    for key in ("campaignStartedAt", "deadlineAt", "lastAttemptAt", "lastFinishedAt",
+                "nextAttemptAt", "lastSuccessAt"):
+        state[key] = _finite_epoch(raw.get(key))
+    for key in ("rejectedHash", "lastError"):
+        value = raw.get(key)
+        state[key] = value[:200] if isinstance(value, str) else ""
+    return state
+
+
+def write_shared_state(state: dict[str, Any]) -> None:
+    try:
+        clean = dict(_SHARED_STATE_DEFAULTS)
+        clean.update({key: state[key] for key in clean if key in state})
+        private_write(shared_state_path(), json.dumps(clean, ensure_ascii=False, separators=(",", ":")) + "\n")
+    except OSError:
+        pass
+
+
+def _update_shared_state(**changes: Any) -> None:
+    state = read_shared_state()
+    state.update(changes)
+    write_shared_state(state)
+
+
+def _shared_token_hash(token: str) -> str:
+    return hashlib.sha256((token or "").encode("utf-8")).hexdigest()
+
+
+def _mark_shared_success() -> None:
+    state = read_shared_state()
+    now = time.time()
+    state.update({
+        "generation": int(state.get("generation", 0)) + 1,
+        "phase": "idle",
+        "owner": "",
+        "rejectedHash": "",
+        "campaignStartedAt": 0.0,
+        "deadlineAt": 0.0,
+        "attempt": 0,
+        "lastFinishedAt": now,
+        "nextAttemptAt": 0.0,
+        "lastSuccessAt": now,
+        "lastError": "",
+    })
+    write_shared_state(state)
+
+
+def _mark_shared_terminal(owner: str, rejected_token: str, error: str, next_delay: float) -> None:
+    now = time.time()
+    _update_shared_state(
+        phase="login_required",
+        owner=owner,
+        rejectedHash=_shared_token_hash(rejected_token),
+        deadlineAt=0.0,
+        lastFinishedAt=now,
+        nextAttemptAt=now + max(0.0, float(next_delay)),
+        lastError=str(error or "sign_in_failed")[:200],
+    )
+
+
+def _mark_shared_idle(error: str = "") -> None:
+    _update_shared_state(
+        phase="idle",
+        owner="",
+        deadlineAt=0.0,
+        lastFinishedAt=time.time(),
+        nextAttemptAt=0.0,
+        lastError=str(error or "")[:200],
+    )
+
+
+def _renewal_lock_busy() -> bool:
+    try:
+        probe = try_renewal_lock()
+    except OSError:
         return False
-    private_write(TOKEN_FILE, fresh + "\n")
-    print(f"[{time.strftime('%d/%b/%Y %H:%M:%S')}] token renewed on demand.", flush=True)
-    return True
+    if probe is None:
+        return True
+    try:
+        probe.close()
+    except OSError:
+        pass
+    return False
 
 
-def open_login_window() -> None:
-    """Open the assisted login window once when nothing else can renew the session."""
-    global _last_login_prompt
+def _external_campaign_active(token: str) -> bool:
+    """Another process owns a live campaign for this rejected token."""
+    state = read_shared_state()
+    if state["phase"] != "renewing" or state["deadlineAt"] <= time.time():
+        return False
+    if state["rejectedHash"] and state["rejectedHash"] != _shared_token_hash(token):
+        return False
+    return _renewal_lock_busy()
+
+
+def _shared_terminal_blocks(token: str, cooldown: float) -> bool:
+    state = read_shared_state()
+    if state["phase"] != "login_required":
+        return False
+    if state["rejectedHash"] and state["rejectedHash"] != _shared_token_hash(token):
+        return False
+    now = time.time()
+    if state["lastFinishedAt"] and now - state["lastFinishedAt"] < cooldown:
+        return True
+    # Background callers also respect the shared nextAttemptAt (e.g. a 15-min
+    # scheduled backoff or 4-min post-campaign quiet period). An active user
+    # request uses a short cooldown and may start a fresh campaign sooner.
+    return cooldown >= BACKGROUND_RENEW_COOLDOWN and state["nextAttemptAt"] > now
+
+
+def try_renewal_lock():
+    """Share the scheduled watchdog's process lock on the private login profile."""
+    handle = RENEW_LOCK_FILE.open("a+b")
+    try:
+        if handle.seek(0, os.SEEK_END) == 0:
+            handle.write(b"0")
+            handle.flush()
+        handle.seek(0)
+        if IS_WINDOWS:
+            import msvcrt
+
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None
+    return handle
+
+
+def login_takeover_requested() -> bool:
+    """A visible-login helper asked the background campaign to hand over the lock.
+
+    The helper writes this marker before waiting for the OS lock.  A stale
+    marker (a helper that died mid-flight) is ignored so a background renewal
+    can never be blocked forever.
+    """
+    try:
+        if not TAKEOVER_FILE.is_file():
+            return False
+        return time.time() - TAKEOVER_FILE.stat().st_mtime < 600
+    except OSError:
+        return False
+
+
+def _clear_login_required() -> None:
+    global _login_needed_at
     with _TOKEN_LOCK:
-        now = time.monotonic()
-        if now - _last_login_prompt < LOGIN_PROMPT_COOLDOWN:
-            return
-        _last_login_prompt = now
+        _login_needed_at = None
+    try:
+        LOGIN_REQUIRED_FILE.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _mark_renewal_success() -> None:
+    try:
+        private_write(RENEW_SUCCESS_FILE, f"{time.time()}\n")
+    except OSError:
+        pass
+    _clear_login_required()
+    _mark_shared_success()
+
+
+def _campaign_delay(attempt: int) -> float:
+    return RECOVERY_RETRY_DELAYS[min(max(0, attempt - 1), len(RECOVERY_RETRY_DELAYS) - 1)]
+
+
+def _campaign_renewal(rejected_token: str) -> bool | None:
+    """Run one bounded background recovery campaign.
+
+    Holds the cross-process OS lock for the whole campaign so the scheduled
+    watchdog cannot start a second sign-in underneath it. Each loop first probes
+    the *current* token unconditionally: re-login for the same session can hand
+    back the same JWT string, so comparing strings is not proof of renewal.
+
+    Returns True (verified token ready), False (campaign ended without one) or
+    None (another process kept the lock for the whole window, so this worker
+    never actually attempted a sign-in and must not mark login_required).
+    """
+    global _last_renew_attempt, _last_renewal_error, _campaign_attempt
+    start = time.monotonic()
+    deadline = start + CAMPAIGN_BUDGET_SECONDS
+    lock = None
+    attempted = False
+    deadline_epoch = time.time() + CAMPAIGN_BUDGET_SECONDS
+    try:
+        while time.monotonic() < deadline:
+            if login_takeover_requested():
+                _last_renewal_error = "manual_takeover"
+                return None
+            if lock is None:
+                lock = try_renewal_lock()
+                if lock is None:
+                    # The scheduled watchdog (or another process) owns the
+                    # sign-in. Wait briefly; our requests keep returning 503.
+                    time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
+                    continue
+                _last_renew_attempt = time.monotonic()
+                deadline_epoch = time.time() + max(0.0, deadline - time.monotonic())
+                _update_shared_state(
+                    phase="renewing",
+                    owner="proxy",
+                    rejectedHash=_shared_token_hash(current_token() or rejected_token),
+                    campaignStartedAt=time.time(),
+                    deadlineAt=deadline_epoch,
+                    attempt=0,
+                    lastAttemptAt=time.time(),
+                    lastFinishedAt=0.0,
+                    nextAttemptAt=0.0,
+                    lastError="",
+                )
+            attempted = True
+            accepted = probe_um_token(current_token()) if current_token() else False
+            if accepted is True:
+                _mark_renewal_success()
+                return True
+            if accepted is None:
+                # Gateway unreachable: neither a rejection nor proof of a valid
+                # token. Never overwrite the stored token in this state.
+                _last_renewal_error = "gateway_unavailable"
+                _campaign_attempt += 1
+                _update_shared_state(
+                    attempt=_campaign_attempt, lastAttemptAt=time.time(),
+                    deadlineAt=deadline_epoch, lastError=_last_renewal_error,
+                )
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.05:
+                    break
+                time.sleep(min(_campaign_delay(_campaign_attempt), max(0.0, remaining)))
+                continue
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.05:
+                break
+            _campaign_attempt += 1
+            _update_shared_state(
+                attempt=_campaign_attempt, lastAttemptAt=time.time(),
+                deadlineAt=deadline_epoch, lastError="",
+            )
+            fresh = None
+            if _campaign_attempt == 1:
+                silent_budget = min(RECOVERY_SILENT_SECONDS, max(0.05, remaining - 0.05))
+                fresh = silent_token_capture(headless=True, timeout=silent_budget)
+                if login_takeover_requested():
+                    _last_renewal_error = "manual_takeover"
+                    return None
+                if not fresh and load_credentials() is None:
+                    # Silent capture against the profile was our only path left.
+                    _last_renewal_error = "no_credentials"
+                    _update_shared_state(lastError=_last_renewal_error)
+                    break
+            if not fresh:
+                login_budget = min(RECOVERY_LOGIN_SECONDS, max(0.05, deadline - time.monotonic() - 0.05))
+                if login_budget < 0.05:
+                    break
+                fresh = auto_login(
+                    timeout=login_budget, allow_window=False,
+                    should_stop=login_takeover_requested,
+                )
+                if login_takeover_requested():
+                    _last_renewal_error = "manual_takeover"
+                    return None
+            if fresh:
+                verdict = probe_um_token(fresh)
+                if verdict is True:
+                    private_write(TOKEN_FILE, fresh + "\n")
+                    _mark_renewal_success()
+                    print(
+                        f"[{time.strftime('%d/%b/%Y %H:%M:%S')}] token renewed on demand.",
+                        flush=True,
+                    )
+                    return True
+                _last_renewal_error = "gateway_unavailable" if verdict is None else "token_rejected"
+            else:
+                _last_renewal_error = "sign_in_failed"
+            _update_shared_state(lastError=_last_renewal_error)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.05:
+                break
+            time.sleep(min(_campaign_delay(_campaign_attempt), max(0.0, remaining)))
+        _last_renewal_error = _last_renewal_error or "login_timeout"
+        if not attempted or _last_renewal_error == "gateway_unavailable":
+            # Never mark login_required merely because the gateway could not be
+            # reached; the next request/campaign may verify normally.
+            return None
+        return False
+    finally:
+        if lock is not None:
+            try:
+                lock.close()
+            except OSError:
+                pass
+
+
+def _run_background_campaign(
+    renewal: "Future[bool | None]", rejected_token: str, cooldown: float
+) -> None:
+    """Finish one shared campaign and always resolve its Future."""
+    global _renewal, _renewal_token, _terminal_token, _terminal_at, _last_renewal_error
+    result: bool | None = False
+    try:
+        result = _campaign_renewal(rejected_token)
+    except Exception as exc:  # noqa: BLE001 - a worker crash must not wedge renewal
+        print(
+            f"[{time.strftime('%d/%b/%Y %H:%M:%S')}] token renewal failed "
+            f"({type(exc).__name__}: {exc}).",
+            flush=True,
+        )
+        result = False
+        _last_renewal_error = "worker_error"
+    try:
+        if result is False:
+            mark_login_required()
+            with _TOKEN_LOCK:
+                _terminal_token = current_token() or rejected_token
+                _terminal_at = time.monotonic()
+            _mark_shared_terminal(
+                "proxy", current_token() or rejected_token,
+                _last_renewal_error or "login_timeout",
+                cooldown if cooldown >= BACKGROUND_RENEW_COOLDOWN else BACKGROUND_RENEW_COOLDOWN,
+            )
+            print(
+                f"[{time.strftime('%d/%b/%Y %H:%M:%S')}] recovery window ended without a "
+                "verified token; manual sign-in may be required.",
+                flush=True,
+            )
+        elif result is None and _last_renewal_error == "manual_takeover":
+            # A visible-login helper asked for the lock.  Publish a terminal-ish
+            # state so the token watchdog cannot start a fresh campaign in the
+            # instant before the helper takes the lock.
+            _mark_shared_terminal(
+                "manual", current_token() or rejected_token, "manual_takeover",
+                BACKGROUND_RENEW_COOLDOWN,
+            )
+            print(
+                f"[{time.strftime('%d/%b/%Y %H:%M:%S')}] background sign-in handed over "
+                "to a visible login request.",
+                flush=True,
+            )
+        elif result is None and _campaign_attempt > 0:
+            # The campaign owned the lock but could not verify anything because
+            # the gateway was unreachable. Do not leave a stale renewing phase.
+            _mark_shared_idle(_last_renewal_error or "recovery_interrupted")
+        with _TOKEN_LOCK:
+            if not renewal.done():
+                renewal.set_result(result)
+            if _renewal is renewal:
+                _renewal = None
+                _renewal_token = None
+    finally:
+        # never leave a Future unresolved, even if logging or state writing failed
+        with _TOKEN_LOCK:
+            if not renewal.done():
+                renewal.set_result(False)
+            if _renewal is renewal:
+                _renewal = None
+                _renewal_token = None
+
+
+def request_token_renewal(
+    rejected_token: str | None = None, *, cooldown: float = REQUEST_TERMINAL_COOLDOWN
+) -> tuple[str, "Future[bool | None] | None"]:
+    """Start or join one background recovery campaign without blocking.
+
+    Returns ``("started" | "pending" | "terminal", future)``. HTTP callers treat
+    started/pending as ``503 Retry-After: 3`` and only terminal as 401. Once a
+    campaign is running, every DSH retry (every 3 s) keeps getting 503 while
+    the single worker attempts sign-in within its budget. A completed failed
+    campaign becomes terminal for ``cooldown`` seconds; a later user turn may
+    start a new campaign.
+    """
+    global _renewal, _renewal_token, _campaign_started_at
+    global _campaign_deadline, _campaign_deadline_epoch, _campaign_attempt, _last_renewal_error
+    token = current_token() if rejected_token is None else rejected_token
+    now = time.monotonic()
+    with _TOKEN_LOCK:
+        if _renewal is not None:
+            return "pending", _renewal
+    # Another process (scheduled watchdog or manual visible login) may own a
+    # live campaign: just report pending, never spawn a second browser worker.
+    if _external_campaign_active(token):
+        return "pending", None
+    if _shared_terminal_blocks(token, cooldown):
+        return "terminal", None
+    with _TOKEN_LOCK:
+        if _renewal is not None:
+            return "pending", _renewal
+        if _terminal_token == token and _terminal_at is not None and now - _terminal_at < cooldown:
+            return "terminal", None
+        renewal: Future[bool | None] = Future()
+        _renewal = renewal
+        _renewal_token = token
+        _campaign_started_at = now
+        _campaign_deadline = now + CAMPAIGN_BUDGET_SECONDS
+        _campaign_deadline_epoch = time.time() + CAMPAIGN_BUDGET_SECONDS
+        _campaign_attempt = 0
+        _last_renewal_error = None
+    try:
+        threading.Thread(
+            target=_run_background_campaign,
+            args=(renewal, token, cooldown),
+            daemon=True,
+            name="um-token-renewal",
+        ).start()
+    except RuntimeError as exc:
+        with _TOKEN_LOCK:
+            if _renewal is renewal:
+                _renewal = None
+                _renewal_token = None
+        print(f"could not start the token renewal thread ({type(exc).__name__}: {exc}).", flush=True)
+        renewal.set_result(False)
+        return "terminal", None
+    return "started", renewal
+
+
+def renew_token_once(cooldown: float = RENEW_COOLDOWN, *, rejected_token: str | None = None) -> bool | None:
+    """Wait for the shared background campaign (compatibility/CLI helper).
+
+    HTTP handlers use request_token_renewal(...) instead, so a browser sign-in
+    never blocks the request thread. None means the campaign is still pending.
+    """
+    status, renewal = request_token_renewal(rejected_token, cooldown=cooldown)
+    if status == "terminal":
+        return False
+    if renewal is None:
+        return None
+    try:
+        return renewal.result(timeout=max(RENEW_WAIT_SECONDS, CAMPAIGN_BUDGET_SECONDS + 30.0))
+    except FutureTimeout:
+        return None
+
+
+def renewal_pending_for(token: str | None = None) -> bool:
+    """True when a local or another process's campaign owns this stale token."""
+    token = current_token() if token is None else token
+    with _TOKEN_LOCK:
+        if _renewal is not None and _renewal_token == token:
+            return True
+        if _renewal is not None:
+            return False
+    return _external_campaign_active(token)
+
+
+def mark_login_required() -> None:
+    global _login_needed_at
+    _login_needed_at = time.time()
+    try:
+        private_write(LOGIN_REQUIRED_FILE, f"{_login_needed_at}\n")
+    except OSError:
+        pass
+
+
+def stale_profile_chrome_pids() -> list[int]:
+    """Chrome instances that hold the private login profile without a debug port.
+
+    Chrome allows one window per --user-data-dir. A leftover window from an earlier
+    login attempt keeps the directory, and a new launch only hands the URL to it and
+    exits, so the requested --remote-debugging-port never appears and auto-login
+    waits out its whole timeout (2026-10-25: every renewal failed this way). Those
+    leftovers are our own login windows, so closing them is safe.
+    """
+    if not IS_WINDOWS:
+        return []
+    profile = BROWSER_PROFILE_DIR.name
+    script = (
+        "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
+        f"Where-Object {{ $_.CommandLine -like '*{profile}*' -and "
+        "$_.CommandLine -notlike '*--remote-debugging-port*' } | "
+        "ForEach-Object { $_.ProcessId }"
+    )
+    try:
+        completed = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [int(line.strip()) for line in completed.stdout.splitlines() if line.strip().isdigit()]
+
+
+def open_login_window(*, background: bool = False) -> subprocess.Popen | None:
+    """Start an owned browser for background or manual sign-in."""
+    global _last_login_prompt
+    if not background:
+        with _TOKEN_LOCK:
+            now = time.monotonic()
+            if _last_login_prompt is not None and now - _last_login_prompt < LOGIN_PROMPT_COOLDOWN:
+                return None
+            _last_login_prompt = now
     if existing_debug_port(any_page=True):
-        return
-    if find_debug_browser(None) is None:
-        return
+        return None
+    clear_stale_debug_port()
+    stamp = time.strftime("%d/%b/%Y %H:%M:%S")
+    # A leftover Chrome root owning the same private profile without a debug
+    # port blocks both visible and background launches (the new process only
+    # hands the URL over and exits), so clean it in both modes. The helper
+    # matches only our exact --user-data-dir and excludes debug-port owners.
+    for stale_pid in stale_profile_chrome_pids():
+        print(
+            f"[{stamp}] closing stale Chrome that holds the private profile "
+            f"without a debug port (pid {stale_pid}).",
+            flush=True,
+        )
+        stop_process_tree(stale_pid)
+    found = find_debug_browser(None)
+    if not found:
+        return None
+    _, executable = found
     port = free_local_port()
-    process = launch_debug_browser(port, headless=False)
-    if process is None:
-        return
+    creation_flags = 0
+    if IS_WINDOWS:
+        creation_flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+    window_flags = ["--headless=new", "--disable-gpu"] if background else ["--new-window", "--start-maximized"]
+    try:
+        process = subprocess.Popen(
+            [
+                str(executable),
+                f"--remote-debugging-port={port}",
+                f"--user-data-dir={BROWSER_PROFILE_DIR}",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-session-crashed-bubble",
+                *window_flags,
+                f"{UPSTREAM}/auth",
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creation_flags,
+            close_fds=True,
+        )
+    except OSError:
+        return None
     private_write(DEBUG_PORT_FILE, f"{port}\n")
     stamp = time.strftime("%d/%b/%Y %H:%M:%S")
     # Confirm the window really came up: a launch that silently handed the URL to
     # an instance already owning the profile must not look like a success, or the
     # user is left waiting for a window that never appears.
-    deadline = time.monotonic() + 4.0
-    while time.monotonic() < deadline and process.poll() is None:
+    deadline = time.monotonic() + 20.0
+    while time.monotonic() < deadline:
         if devtools_targets(port):
+            break
+        if background and process.poll() is not None:
             break
         time.sleep(0.4)
     if not devtools_targets(port):
+        if background:
+            if process.poll() is None:
+                stop_process_tree(process.pid)
+            close_login_window(None, port, None, "")
+            return None
         with _TOKEN_LOCK:
-            _last_login_prompt = 0.0
-        print(
-            f"[{stamp}] could not open the UM login window automatically "
-            "(no debug port answered). Run 'refresh' to log in by hand.",
-            flush=True,
-        )
-        return
+            _last_login_prompt = None
+        if process.poll() is not None:
+            print(
+                f"[{stamp}] a Chrome window already owns the private login profile and "
+                "exposes no debug port, so the new window only handed the URL over. "
+                "Close that window and run the command again, or sign in there once and "
+                "the proxy picks the session up by itself.",
+                flush=True,
+            )
+        else:
+            print(
+                f"[{stamp}] could not open the UM login window automatically "
+                "(no debug port answered). Run 'refresh' to log in by hand.",
+                flush=True,
+            )
+        return None
+    if background:
+        return process
     print(
         f"[{stamp}] the UM session cannot be renewed silently; opened the login window "
         "- sign in there once and the proxy recovers by itself.",
         flush=True,
     )
+    return process
+
+
+def close_login_window(
+    process: subprocess.Popen | None, port: int, browser: DevToolsSession | None, target_id: str
+) -> None:
+    """Dismiss the assisted login UI once a token has been captured.
+
+    Leaving the page open keeps a Chrome window (and its debug port) alive for
+    nothing, and the next login attempt then only hands its URL over to that
+    stale window. Closing gracefully also lets Chrome flush the refreshed session
+    cookies into the private profile, which the silent token capture depends on.
+    """
+    try:
+        if browser is not None and target_id:
+            browser.call("Target.closeTarget", {"targetId": target_id})
+    except Exception:
+        pass
+    if process is not None and process.poll() is None:
+        if browser is not None:
+            try:
+                browser.call("Browser.close")
+            except Exception:
+                pass
+        try:
+            process.wait(timeout=6.0)
+        except subprocess.TimeoutExpired:
+            stop_process_tree(process.pid)
+    try:
+        if int(DEBUG_PORT_FILE.read_text(encoding="utf-8").strip()) == port:
+            DEBUG_PORT_FILE.unlink()
+    except (FileNotFoundError, ValueError, OSError):
+        pass
+
 
 
 CREDENTIALS_FILE = INSTALL_DIR / "credentials.dat"
@@ -1233,6 +1990,22 @@ AUTOLOGIN_CLICK_JS = """
 })(%s)
 """
 
+AUTOLOGIN_DUMP_JS = """
+(function(){
+  function pick(sel){
+    return Array.prototype.map.call(document.querySelectorAll(sel), function(el){
+      return (el.type || el.tagName) + '#' + (el.id || '') + '[' + (el.name || '') + ']';
+    }).slice(0, 12);
+  }
+  return JSON.stringify({
+    title: document.title,
+    inputs: pick('input'),
+    buttons: pick('button'),
+    forms: document.querySelectorAll('form').length
+  });
+})()
+"""
+
 AUTOLOGIN_DUO_PUSH_JS = """
 (function(){
   var wanted = /push|傳送|发送|發送|send me|呼叫|call me/i;
@@ -1297,68 +2070,91 @@ def load_credentials() -> tuple[str, str] | None:
         return None
 
 
-def auto_login(timeout: float = AUTO_LOGIN_SECONDS) -> str | None:
+def auto_login(
+    timeout: float = AUTO_LOGIN_SECONDS,
+    *,
+    allow_window: bool = True,
+    should_stop: Any = None,
+) -> str | None:
     """Sign in automatically with the stored credentials and return a fresh token.
 
     Drives the real login page inside the private profile (so any Duo
     'remember this browser' cookie applies): /auth -> UMPASS button -> ADFS form
     -> back to the app. Returns None when a human is needed (two-factor push
     that nobody approved, wrong password, timeout, ...).
+
+    ``should_stop`` (optional) is polled while the page is driven; the
+    background recovery campaign passes it so a visible-login request can take
+    the lock over without waiting out a 75 s timeout.
     """
     credentials = load_credentials()
     if not credentials:
         return None
     username, password = credentials
     stamp = time.strftime("%d/%b/%Y %H:%M:%S")
+    window_process: subprocess.Popen | None = None
+    # Chrome can take longer than the confirm window to publish its debug port on
+    # a cold or busy machine (2026-10-27 17:55: a single 8 s attempt logged
+    # "auto-login skipped" while the window was still starting). Give the launch
+    # a few chances before declaring the window missing.
     port = existing_debug_port(any_page=True)
-    launched: subprocess.Popen[bytes] | None = None
+    for attempt in range(3):
+        if port is not None:
+            break
+        window_process = open_login_window(background=not allow_window)
+        port = existing_debug_port(any_page=True)
+        if port is None and attempt < 2:
+            time.sleep(1.0)
     if port is None:
-        # Automatic sign-in needs no window of its own: drive a headless instance
-        # against the same private profile (so the Duo device-trust cookie applies)
-        # and shut it down again. Leaving a window open here is what piled visible
-        # pages up on screen after every renewal (2026-10-30).
-        port = free_local_port()
-        launched = launch_debug_browser(port, headless=True)
-        if launched is not None:
-            try:
-                private_write(DEBUG_PORT_FILE, f"{port}\n")
-            except OSError:
-                pass
-            wait_until = time.monotonic() + 20.0
-            while time.monotonic() < wait_until and not devtools_targets(port):
-                if launched.poll() is not None:
-                    break
-                time.sleep(0.3)
-        if not devtools_targets(port):
-            if launched is not None:
-                stop_process_tree(launched.pid)
-                launched = None
-            # Fall back to the visible window: only a human can finish some logins.
-            open_login_window()
-            port = existing_debug_port(any_page=True)
-    if port is None:
+        print(f"[{stamp}] auto-login skipped: no login window with a debug port is open.", flush=True)
         return None
-    try:
-        version = request_json(f"http://127.0.0.1:{port}/json/version")
-        browser = DevToolsSession(str(version["webSocketDebuggerUrl"]), timeout=20.0)
-    except Exception:
+    browser = None
+    for attempt in range(2):
+        try:
+            version = request_json(f"http://127.0.0.1:{port}/json/version")
+            browser = DevToolsSession(str(version["webSocketDebuggerUrl"]), timeout=20.0)
+            break
+        except Exception:
+            clear_stale_debug_port()
+            if attempt or not allow_window:
+                break
+            window_process = open_login_window()
+            port = existing_debug_port(any_page=True)
+            if port is None:
+                break
+    if browser is None:
+        if window_process is not None and not allow_window and window_process.poll() is None:
+            stop_process_tree(window_process.pid)
+        print(
+            f"[{stamp}] auto-login skipped: the login window's debug port did not answer.",
+            flush=True,
+        )
         return None
 
     target_id = ""
     page = None
     got_token = ""
+    created_target = False
     try:
         # A new tab in the *default* context: the user's own window keeps its state
         # while we still inherit the profile's cookies (Duo device trust included).
-        target_id = str(browser.call("Target.createTarget", {"url": "about:blank"})["targetId"])
-        ws_url = ""
-        deadline = time.monotonic() + 10.0
-        while time.monotonic() < deadline and not ws_url:
-            for item in devtools_targets(port):
-                if item.get("id") == target_id:
-                    ws_url = str(item.get("webSocketDebuggerUrl") or "")
-            if not ws_url:
-                time.sleep(0.25)
+        # Drive the window the user can actually see: a hidden extra tab makes the
+        # Duo prompt easy to miss, and the visible window is the one already open.
+        visible = first_page_target(port)
+        if visible is not None:
+            target_id = str(visible.get("id") or "")
+            ws_url = str(visible.get("webSocketDebuggerUrl") or "")
+        else:
+            created_target = True
+            target_id = str(browser.call("Target.createTarget", {"url": "about:blank"})["targetId"])
+            ws_url = ""
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline and not ws_url:
+                for item in devtools_targets(port):
+                    if item.get("id") == target_id:
+                        ws_url = str(item.get("webSocketDebuggerUrl") or "")
+                if not ws_url:
+                    time.sleep(0.25)
         if not ws_url:
             return None
         page = DevToolsSession(ws_url, timeout=25.0)
@@ -1382,13 +2178,19 @@ def auto_login(timeout: float = AUTO_LOGIN_SECONDS) -> str | None:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             time.sleep(0.8)
+            if should_stop is not None and should_stop():
+                print(
+                    f"[{stamp}] stopping this sign-in because a visible login asked for the lock.",
+                    flush=True,
+                )
+                return None
             try:
                 snap = json.loads(evaluate(AUTOLOGIN_STATE_JS) or "{}")
             except ValueError:
                 continue
             href = str(snap.get("href") or "")
             token = str(snap.get("token") or "")
-            if token and probe_um_token(token) is not False:
+            if token and probe_um_token(token) is True:
                 got_token = token
                 print(f"[{stamp}] auto-login succeeded.", flush=True)
                 return token
@@ -1407,11 +2209,25 @@ def auto_login(timeout: float = AUTO_LOGIN_SECONDS) -> str | None:
             if snap.get("hasPassword"):
                 if href != filled_for:
                     filled_for = href
-                    evaluate(AUTOLOGIN_FILL_JS % (json.dumps(username), json.dumps(password)))
-                    print(
-                        f"[{stamp}] filled the UM login form with the stored credentials.",
-                        flush=True,
-                    )
+                    filled_ok = False
+                    outcome = evaluate(AUTOLOGIN_FILL_JS % (json.dumps(username), json.dumps(password)))
+                    if outcome.startswith("{"):
+                        try:
+                            info = json.loads(outcome)
+                        except ValueError:
+                            info = {}
+                        filled_ok = bool(info.get("user_len")) and bool(info.get("pass_len"))
+                    if filled_ok:
+                        print(
+                            f"[{stamp}] filled the UM login form with the stored credentials.",
+                            flush=True,
+                        )
+                    else:
+                        print(
+                            f"[{stamp}] could not fill the UM login form automatically "
+                            f"({outcome or 'no response'}); page: {str(evaluate(AUTOLOGIN_DUMP_JS))[:400]}",
+                            flush=True,
+                        )
                 if snap.get("error") and not bad_password:
                     bad_password = True
                     attempts += 1
@@ -1448,39 +2264,19 @@ def auto_login(timeout: float = AUTO_LOGIN_SECONDS) -> str | None:
     finally:
         if page is not None:
             page.close()
-        if target_id:
-            # Always drop the tab this login created: a failed or timed-out attempt
-            # used to leave an /auth page behind, so every retry added another one.
+        if got_token or (window_process is not None and not allow_window):
+            # The login page has done its job: dismiss it, and the window this
+            # run opened, so no stray Chrome keeps the profile or a debug port.
+            close_login_window(window_process, port, browser, target_id)
+        elif created_target and target_id:
             try:
                 browser.call("Target.closeTarget", {"targetId": target_id})
             except Exception:
-                pass
-        if launched is None and got_token and port is not None:
-            # We drove a visible login window (reused from an earlier prompt or opened
-            # as the fallback). It has done its job now, and leaving it on screen is the
-            # leftover the user complained about on 2026-10-30. Browser.close must run
-            # before the session is closed below, or it would only raise.
-            try:
-                browser.call("Browser.close")
-            except Exception:
-                pass
-            try:
-                DEBUG_PORT_FILE.unlink()
-            except OSError:
                 pass
         try:
             browser.close()
         except Exception:
             pass
-        if launched is not None:
-            # The headless instance existed only for this login: take it down so no
-            # stray browser process (or page) survives the cycle.
-            stop_process_tree(launched.pid)
-            try:
-                if DEBUG_PORT_FILE.read_text(encoding="utf-8").strip() == str(port):
-                    DEBUG_PORT_FILE.unlink()
-            except OSError:
-                pass
 
 
 def monitor_browser_storage(
@@ -1660,7 +2456,7 @@ def windows_pid_alive(pid: int) -> bool:
                 ["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
                 capture_output=True,
                 timeout=20,
-                creationflags=CREATE_NO_WINDOW,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             ).stdout
             or b""
         )
@@ -1679,7 +2475,7 @@ def windows_process_command(pid: int) -> str | None:
             ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
             capture_output=True,
             timeout=45,
-            creationflags=CREATE_NO_WINDOW,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -1714,6 +2510,24 @@ def health(port: int, timeout: float = 2) -> dict[str, Any] | None:
         return result if isinstance(result, dict) else None
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError):
         return None
+
+
+def detect_port(preferred: int | None = None) -> int:
+    """Return the port a live proxy answers on, else the preferred/default one.
+
+    Two flows share this file: the classic CLI (8787) and the on-demand DSH
+    plugin (8788). Assuming the wrong one made ``status`` say "stopped" and
+    ``stop`` report "not running" while a healthy proxy kept the port.
+    """
+    candidates: list[int] = []
+    for port in (preferred, ON_DEMAND_PORT, DEFAULT_PORT):
+        if port is not None and port not in candidates:
+            candidates.append(port)
+    for port in candidates:
+        state = health(port, timeout=1.0)
+        if state and state.get("service") == "um-opencode-proxy":
+            return port
+    return preferred if preferred is not None else DEFAULT_PORT
 
 
 def start_proxy(port: int, *, quiet: bool = False) -> None:
@@ -1768,6 +2582,18 @@ def stop_proxy(*, quiet: bool = False) -> None:
             PID_FILE.unlink()
         except FileNotFoundError:
             pass
+        survivors = proxy_process_pids()
+        for listener in survivors:
+            subprocess.run(
+                ["taskkill", "/PID", str(listener), "/T", "/F"],
+                capture_output=True,
+                timeout=30,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        if survivors:
+            if not quiet:
+                print(f"Proxy stopped (pid {', '.join(str(item) for item in survivors)}).")
+            return
         if not quiet:
             print("Proxy is not running.")
         return
@@ -1788,7 +2614,7 @@ def stop_proxy(*, quiet: bool = False) -> None:
             ["taskkill", "/PID", str(pid), "/T", "/F"],
             capture_output=True,
             timeout=30,
-            creationflags=CREATE_NO_WINDOW,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     else:
         check = subprocess.run(
@@ -1911,14 +2737,24 @@ def login(args: argparse.Namespace) -> None:
     """Sign in with the stored credentials and store the resulting token."""
     if load_credentials() is None:
         die(f"No stored credentials. Run: {SCRIPT_FILE} set-credentials")
-    print("Signing in to UM with the stored credentials (normally no window appears)...")
-    fresh = auto_login(timeout=args.timeout)
+    print("Signing in to UM in the background." if args.background else
+          "Signing in to UM with the stored credentials.")
+    fresh = auto_login(timeout=args.timeout, allow_window=not args.background)
     if not fresh:
+        _mark_shared_terminal(
+            "manual", current_token(), "sign_in_failed", REQUEST_TERMINAL_COOLDOWN
+        )
         die(
             "Automatic sign-in did not complete. If UM asked for two-factor approval, "
             "approve it on your phone and try again; otherwise run 'refresh'."
         )
     private_write(TOKEN_FILE, fresh + "\n")
+    try:
+        private_write(RENEW_SUCCESS_FILE, f"{time.time()}\n")
+    except OSError:
+        pass
+    _clear_login_required()
+    _mark_shared_success()
     models = validate_token(fresh)
     print(f"Signed in. Models: {', '.join(models)}")
     print("A running proxy picks the new token up on the next request.")
@@ -1943,9 +2779,7 @@ def upstream_diagnosis(token: str) -> str:
         "User-Agent": "UMOpenCodeProxy/1.2",
     }
     try:
-        connection = http.client.HTTPSConnection(
-            "chat.genai.um.edu.mo", 443, timeout=20, context=ssl.create_default_context()
-        )
+        connection = upstream_connection(20)
         connection.request("GET", "/api/models", headers=headers)
         response = connection.getresponse()
         body = response.read().decode("utf-8", "replace")
@@ -1972,6 +2806,23 @@ def status(args: argparse.Namespace) -> None:
     print(f"Upstream (UM)     : {upstream_diagnosis(token)}")
     print(f"API base URL       : http://{DEFAULT_HOST}:{args.port}/v1")
     print(f"OpenCode installed : {'yes' if command_exists('opencode') else 'no'}")
+    running_build = None
+    if state:
+        try:
+            key = read_secret(LOCAL_KEY_FILE, "local API key")
+            request = urllib.request.Request(
+                f"http://{DEFAULT_HOST}:{args.port}/diagnostics",
+                headers={"Authorization": f"Bearer {key}"},
+            )
+            with urllib.request.urlopen(request, timeout=5) as response:
+                running_build = json.load(response).get("proxy", {}).get("build")
+        except (OSError, urllib.error.URLError, ValueError):
+            running_build = None
+    if running_build:
+        note = "" if running_build == PROXY_BUILD else "  <-- older code, restart the proxy"
+        print(f"Proxy build        : {running_build}{note}")
+    else:
+        print(f"Proxy build        : {PROXY_BUILD} (this file)")
     if token_payload and isinstance(token_payload.get("exp"), (int, float)):
         expires = dt.datetime.fromtimestamp(token_payload["exp"], dt.timezone.utc)
         print(f"Token expires      : {expires.isoformat()}")
@@ -2076,10 +2927,7 @@ def test(args: argparse.Namespace) -> None:
             "um-genai/Qwen3.5-397B-A17B",
             "Reply with exactly: OPENCODE_OK",
         ]
-        result = subprocess.run(
-            command, env=env, text=True, capture_output=True, timeout=120,
-            creationflags=CREATE_NO_WINDOW,
-        )
+        result = subprocess.run(command, env=env, text=True, capture_output=True, timeout=120)
         if result.returncode != 0 or "OPENCODE_OK" not in result.stdout:
             die(f"OpenCode test failed:\n{(result.stderr or result.stdout)[-1000:]}")
         print("OpenCode test : PASS")
@@ -2331,13 +3179,109 @@ def openai_json_to_sse(payload: dict[str, Any]) -> bytes:
     return "".join(encoded).encode()
 
 
+PROXY_STARTED_AT = time.time()
+PROXY_STATS: dict[str, object] = {
+    "requests": 0,
+    "upstreamFailures": 0,
+    "upstreamRetries": 0,
+    "lastUpstreamError": None,
+    "lastUpstreamErrorAt": None,
+}
+
+_LOG_LINE = re.compile(r"^\[(\d{2})/([A-Za-z]{3})/(\d{4}) (\d{2}):(\d{2}):(\d{2})\]")
+# Only the status that follows the closing quote of the request line counts as a
+# real 5xx answer; a bare "502" also appears inside Python tracebacks
+# (`File "...\\http\\server.py", line 502, in handle`) and in the source line
+# that builds the 502 JSON, which used to inflate the counter ~14x.
+_ACCESS_5XX = re.compile(r'" (50[234]) ')
+_LOG_MONTHS = {
+    name: index + 1
+    for index, name in enumerate(
+        ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    )
+}
+
+
+def _log_timestamp(line: str) -> float | None:
+    match = _LOG_LINE.match(line)
+    if not match:
+        return None
+    day, month, year, hour, minute, second = match.groups()
+    month_number = _LOG_MONTHS.get(month[0].upper() + month[1:].lower())
+    if month_number is None:
+        return None
+    try:
+        return time.mktime(
+            (int(year), month_number, int(day), int(hour), int(minute), int(second), 0, 0, -1)
+        )
+    except (OverflowError, ValueError):
+        return None
+
+
+def scan_recent_log(path, hours: float = 24.0, max_bytes: int = 4_000_000):
+    """Summarise upstream trouble in the proxy access log (last `hours`)."""
+    summary: dict[str, object] = {
+        "windowHours": hours,
+        "lines": 0,
+        "starts": 0,
+        "upstreamFailures": 0,
+        "upstreamRetries": 0,
+        "http5xx": 0,
+        "lastError": None,
+        "lastErrorAt": None,
+        "error": None,
+    }
+    try:
+        with path.open("rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - max_bytes))
+            data = handle.read().decode("utf-8", "replace")
+    except OSError as exc:
+        summary["error"] = f"{type(exc).__name__}: {exc}"
+        return summary
+    cutoff = time.time() - hours * 3600
+    summary["truncated"] = size > max_bytes
+    for line in data.splitlines():
+        stamp = _log_timestamp(line)
+        if stamp is not None and stamp < cutoff:
+            continue
+        summary["lines"] = int(summary["lines"]) + 1
+        if "upstream failed:" in line:
+            summary["upstreamFailures"] = int(summary["upstreamFailures"]) + 1
+            summary["lastError"] = line.split("upstream failed:", 1)[1].strip()[:300]
+            summary["lastErrorAt"] = time.strftime(
+                "%Y-%m-%dT%H:%M:%SZ", time.localtime(stamp if stamp is not None else time.time())
+            )
+        elif " failed (attempt " in line or "); retrying" in line:
+            summary["upstreamRetries"] = int(summary["upstreamRetries"]) + 1
+        elif _ACCESS_5XX.search(line):
+            summary["http5xx"] = int(summary["http5xx"]) + 1
+        elif "start UM proxy" in line:
+            summary["starts"] = int(summary["starts"]) + 1
+    return summary
+
+
 class UpstreamConnectError(OSError):
     """The TCP or TLS connection failed before a request was sent."""
+
+
+class MissingUMToken(Exception):
+    """A request cannot start until a UM login token is available."""
 
 
 @cache
 def upstream_tls_context() -> ssl.SSLContext:
     return ssl.create_default_context()
+
+
+def upstream_connection(timeout: float):
+    """Use HTTPS for the real gateway; allow an HTTP test gateway via env."""
+    if UPSTREAM_SCHEME == "http":
+        return http.client.HTTPConnection(CHAT_HOST, UPSTREAM_PORT, timeout=timeout)
+    return http.client.HTTPSConnection(
+        CHAT_HOST, UPSTREAM_PORT, timeout=timeout, context=upstream_tls_context()
+    )
 
 
 class ProxyHandler(BaseHTTPRequestHandler):
@@ -2346,6 +3290,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
     def handle_one_request(self) -> None:
         self._response_started = False
+        self._upstream_request_sent = False
+        self._upstream_read_timeout = UPSTREAM_READ_TIMEOUT_SECONDS
         try:
             super().handle_one_request()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
@@ -2354,30 +3300,184 @@ class ProxyHandler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: object) -> None:
         sys.stderr.write(f"[{self.log_date_time_string()}] {self.client_address[0]} {fmt % args}\n")
 
-    def send_response(self, code: int, message: str | None = None) -> None:
-        self._response_started = True
-        super().send_response(code, message)
 
-    def fail_upstream(self, exc: Exception) -> None:
-        self.log_message("upstream failed: %s: %s", type(exc).__name__, exc)
-        if self._response_started:
-            self.close_connection = True
-            return
-        self.json_response(502, {"error": {"message": f"Upstream request failed: {exc}"}})
-
-
-    def json_response(self, status_code: int, payload: Any) -> None:
+    def json_response(self, status_code: int, payload: Any, *, retry_after: int | None = None) -> None:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode()
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("Access-Control-Allow-Origin", "*")
+        if retry_after is not None:
+            self.send_header("Retry-After", str(retry_after))
         if self.close_connection:
             self.send_header("Connection", "close")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
+
+    def send_response(self, code: int, message: str | None = None) -> None:
+        self._response_started = True
+        super().send_response(code, message)
+
+    def response_started(self) -> bool:
+        """True once a status line has been queued for this request.
+
+        Sending a second HTTP response after that would corrupt the stream a
+        client is already reading, so upstream errors become a silent
+        connection close once the response is under way.
+        """
+        return getattr(self, "_response_started", False)
+
+    def note_upstream_failure(self, exc: Exception) -> None:
+        PROXY_STATS["upstreamFailures"] = int(PROXY_STATS["upstreamFailures"]) + 1
+        PROXY_STATS["lastUpstreamError"] = f"{type(exc).__name__}: {exc}"
+        PROXY_STATS["lastUpstreamErrorAt"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+    def session_status(self) -> dict[str, object]:
+        try:
+            issued_at = TOKEN_FILE.stat().st_mtime
+        except OSError:
+            issued_at = 0.0
+        try:
+            scheduled_login_at = LOGIN_REQUIRED_FILE.stat().st_mtime
+        except OSError:
+            scheduled_login_at = 0.0
+        shared = read_shared_state()
+        now_wall = time.time()
+        with _TOKEN_LOCK:
+            local_active = _renewal is not None
+            local_attempt = _campaign_attempt
+            local_deadline = _campaign_deadline_epoch
+            local_error = _last_renewal_error
+            login_required = max(_login_needed_at or 0.0, scheduled_login_at) > issued_at
+        lock_busy = False if local_active else _renewal_lock_busy()
+        shared_active = (
+            shared["phase"] == "renewing"
+            and shared["deadlineAt"] > now_wall
+            and lock_busy
+        )
+        if local_active:
+            renewing, phase, owner = True, "renewing", "proxy"
+            attempt, deadline_epoch = local_attempt, local_deadline
+            last_error = local_error
+        elif shared_active:
+            renewing, phase = True, "renewing"
+            owner = shared["owner"] or "external"
+            attempt, deadline_epoch = shared["attempt"], shared["deadlineAt"]
+            last_error = shared["lastError"] or None
+        else:
+            renewing = False
+            phase = "login_required" if login_required else "idle"
+            owner = shared["owner"] if login_required else ""
+            attempt, deadline_epoch = 0, None
+            last_error = shared["lastError"] or local_error
+        return {
+            "renewing": renewing,
+            "loginRequired": login_required,
+            "phase": phase,
+            "owner": owner,
+            "retryAfterSeconds": RENEW_RETRY_AFTER_SECONDS,
+            "attempt": attempt,
+            "deadlineAt": int(deadline_epoch * 1000) if deadline_epoch else None,
+            "nextAttemptAt": (
+                int(shared["nextAttemptAt"] * 1000)
+                if shared["nextAttemptAt"] and phase == "login_required"
+                else None
+            ),
+            "generation": shared["generation"],
+            "lastError": last_error,
+        }
+
+    def fail_upstream(self, exc: Exception) -> None:
+        self.log_message("upstream failed: %s: %s", type(exc).__name__, exc)
+        self.note_upstream_failure(exc)
+        if self.response_started():
+            self.close_connection = True
+            self.log_message(
+                "response already started; closing the connection instead of sending 502 into it"
+            )
+            return
+        try:
+            if self.command == "POST" and self._upstream_request_sent:
+                message = "[um_request_outcome_unknown] UM interrupted the request after dispatch."
+            elif not self._upstream_request_sent:
+                # Machine-readable: only failures proven to have happened before
+                # the POST left this process may be replayed by DSH.
+                message = f"[um_request_not_dispatched] Upstream request failed before dispatch: {exc}"
+            else:
+                # Idempotent GET (or a non-POST caller); do not mark it as safe
+                # for automatic chat replay.
+                message = f"Upstream request failed: {exc}"
+            self.json_response(502, {"error": {"message": message}})
+        except (OSError, http.client.HTTPException):
+            self.close_connection = True
+
+    def forward_retry_headers(self, response) -> None:
+        """Pass the upstream's rate-limit wait hints through to DSH."""
+        for header in ("Retry-After", "retry-after-ms"):
+            try:
+                value = response.getheader(header, None)
+            except (AttributeError, OSError, http.client.HTTPException, TypeError):
+                value = None
+            if value is not None and str(value).strip():
+                self.send_header(header, str(value).strip())
+
+    def probe_upstream(self) -> dict[str, object]:
+        connection = None
+        try:
+            self._upstream_read_timeout = 8
+            connection, response = self.upstream_with_retry("GET", "/api/models", attempts=1)
+            status = response.status
+            try:
+                response.read()
+            except (OSError, http.client.HTTPException):
+                pass
+            return {"ok": 200 <= status < 300, "status": status}
+        except (OSError, http.client.HTTPException, MissingUMToken) as exc:
+            return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+        finally:
+            if connection is not None:
+                connection.close()
+
+    def diagnostics(self, probe: bool = False, with_log: bool = False) -> dict[str, object]:
+        token_info: dict[str, object]
+        try:
+            token = current_token()
+            if not token:
+                raise ValueError("UM login token is missing")
+            seconds_left = token_seconds_left(token)
+            token_info = {
+                "present": True,
+                "secondsLeft": seconds_left,
+                "valid": bool(seconds_left is not None and seconds_left > 0),
+                "expiresAt": (
+                    time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + seconds_left))
+                    if seconds_left is not None
+                    else None
+                ),
+            }
+        except (OSError, ValueError) as exc:
+            token_info = {"present": False, "error": f"{type(exc).__name__}: {exc}"}
+        payload: dict[str, object] = {
+            "status": "ok",
+            "service": self.server_version,
+            "proxy": {
+                "pid": os.getpid(),
+                "port": self.server.server_address[1],
+                "startedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(PROXY_STARTED_AT)),
+                "uptimeSeconds": round(time.time() - PROXY_STARTED_AT, 1),
+                "build": PROXY_BUILD,
+            },
+            "token": token_info,
+            "session": self.session_status(),
+            "stats": dict(PROXY_STATS),
+        }
+        if with_log:
+            payload["log"] = scan_recent_log(LOG_FILE, hours=24.0)
+        if probe:
+            payload["upstream"] = self.probe_upstream()
+        return payload
 
     def do_OPTIONS(self) -> None:  # noqa: N802
         self.send_response(204)
@@ -2395,10 +3495,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
         return secrets.compare_digest(supplied.encode(), expected.encode())
 
     def upstream(self, method: str, path: str, body: bytes | None = None):
-        token = read_secret(TOKEN_FILE, "UM login token")
-        connection = http.client.HTTPSConnection(
-            "chat.genai.um.edu.mo", 443, timeout=10, context=upstream_tls_context()
-        )
+        self._upstream_request_sent = False
+        token = self._upstream_token = current_token()
+        if not token:
+            raise MissingUMToken("UM login token is missing")
+        connection = upstream_connection(10)
         headers = {
             "Accept": "application/json, text/event-stream",
             "Authorization": f"Bearer {token}",
@@ -2411,46 +3512,127 @@ class ProxyHandler(BaseHTTPRequestHandler):
             except (OSError, http.client.HTTPException) as exc:
                 raise UpstreamConnectError(str(exc)) from exc
             # A slow model can take much longer to answer than TCP/TLS needs to connect.
-            connection.sock.settimeout(600)
+            connection.sock.settimeout(self._upstream_read_timeout)
+            self._upstream_request_sent = True
             connection.request(method, path, body=body, headers=headers)
             return connection, connection.getresponse()
         except (OSError, http.client.HTTPException):
             connection.close()
             raise
 
-    def upstream_with_retry(self, method: str, path: str, body: bytes | None = None):
-        """Send one upstream request, retrying the gateway's transient failures.
+    def upstream_with_retry(
+        self, method: str, path: str, body: bytes | None = None, attempts: int | None = None
+    ):
+        """Retry transient upstream failures for callers that do not own retries.
 
-        A 502/503/504 is retryable. Token renewal requires a confirmed
-        rejection. Transport errors on POST are retryable only before sending.
+        DSH chat POSTs deliberately skip this loop (the plugin sets
+        X-UM-Retry-Owner: dsh), so a retry is never multiplied by both layers.
+        A transport error on POST is retryable only when it happened before the
+        request was sent.
         """
         delays = UPSTREAM_RETRY_DELAYS
-        checked = False
-        for attempt in range(len(delays) + 1):
+        limit = len(delays) + 1 if attempts is None else max(1, int(attempts))
+        for attempt in range(1, limit + 1):
             try:
                 connection, response = self.upstream(method, path, body)
             except (OSError, http.client.HTTPException) as exc:
-                if attempt >= len(delays) or (method == "POST" and not isinstance(exc, UpstreamConnectError)):
+                if attempt == limit or (
+                    method == "POST" and not isinstance(exc, UpstreamConnectError)
+                ):
                     raise
-                time.sleep(delays[attempt])
+                self.log_message(
+                    "upstream %s %s failed (attempt %d/%d); retrying: %s: %s",
+                    method,
+                    path,
+                    attempt,
+                    limit,
+                    type(exc).__name__,
+                    exc,
+                )
+                PROXY_STATS["upstreamRetries"] = int(PROXY_STATS["upstreamRetries"]) + 1
+                time.sleep(delays[min(attempt - 1, len(delays) - 1)])
                 continue
-            if response.status not in UPSTREAM_RETRY_STATUSES:
-                return connection, response
-            if attempt >= len(delays):
+            if response.status in UPSTREAM_RETRY_STATUSES and attempt < limit:
+                response.close()
+                connection.close()
+                self.log_message(
+                    "upstream %s %s answered %d (attempt %d/%d); retrying",
+                    method,
+                    path,
+                    response.status,
+                    attempt,
+                    limit,
+                )
+                PROXY_STATS["upstreamRetries"] = int(PROXY_STATS["upstreamRetries"]) + 1
+                time.sleep(delays[min(attempt - 1, len(delays) - 1)])
+                continue
+            return connection, response
+        raise AssertionError("unreachable")
+
+    def upstream_with_session(self, method: str, path: str, body: bytes | None = None):
+        """Fail fast while a background renewal runs; never block on browser login.
+
+        DSH retries 503 um_session_renewing every 3 s for about 3 minutes. The
+        campaign worker keeps the pending marker alive across its short sign-in
+        attempts; the next DSH attempt succeeds as soon as a verified token is
+        stored. Requests that arrive while it runs never touch UM again.
+        """
+        dsh_chat = method == "POST" and self.headers.get("X-UM-Retry-Owner") == "dsh"
+        if renewal_pending_for():
+            self.session_renewing_response()
+            return None, None
+        send = self.upstream if dsh_chat else self.upstream_with_retry
+        self._upstream_token = ""
+        connection = response = None
+        try:
+            connection, response = send(method, path, body)
+        except MissingUMToken:
+            pass
+        else:
+            # 403 is an access denial. A replaced/expired UM login token is
+            # reported as 401; probing synchronously here could block a request
+            # for up to 12 seconds and defeat the fast 503 path.
+            rejected = response.status == 401
+            if not rejected:
                 return connection, response
             response.close()
             connection.close()
-            if not checked:
-                checked = True
-                if probe_um_token(current_token()) is False:
-                    renew_token_once()
-            time.sleep(delays[attempt])
-        raise AssertionError("unreachable")
+        status, _future = request_token_renewal(
+            self._upstream_token, cooldown=REQUEST_TERMINAL_COOLDOWN
+        )
+        if status in {"started", "pending"}:
+            self.session_renewing_response()
+        else:
+            mark_login_required()
+            self.json_response(401, {"error": {
+                "message": SESSION_EXPIRED_MESSAGE, "type": "um_session_expired",
+            }})
+        return None, None
+
+    def session_renewing_response(self) -> None:
+        self.json_response(503, {"error": {
+            "message": SESSION_RENEWING_MESSAGE,
+            "type": "um_session_renewing",
+        }}, retry_after=RENEW_RETRY_AFTER_SECONDS)
 
     def do_GET(self) -> None:  # noqa: N802
         path = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
+        PROXY_STATS["requests"] = int(PROXY_STATS["requests"]) + 1
         if path in {"/", "/health"}:
             self.json_response(200, {"status": "ok", "service": "um-opencode-proxy"})
+            return
+        if path == "/diagnostics":
+            if not self.local_authorized():
+                self.json_response(401, {"error": {"message": "Invalid local API key"}})
+                return
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            self.json_response(
+                200,
+                self.diagnostics(
+                    probe=query.get("probe", ["0"])[0].lower() not in {"", "0", "false", "no"},
+                    with_log=query.get("log", ["0"])[0].lower() not in {"", "0", "false", "no"},
+                ),
+            )
             return
         if path != "/v1/models":
             self.json_response(404, {"error": {"message": f"Unsupported route: {path}"}})
@@ -2460,20 +3642,14 @@ class ProxyHandler(BaseHTTPRequestHandler):
             return
         connection = None
         try:
-            connection, response = self.upstream_with_retry("GET", "/api/models")
+            connection, response = self.upstream_with_session("GET", "/api/models")
+            if response is None:
+                return
             body = response.read()
-            if response.status in (401, 403) and renew_token_once():
-                connection.close()
-                connection, response = self.upstream("GET", "/api/models")
-                body = response.read()
             if response.status == 200:
                 body = normalize_models(body)
-            elif response.status in (401, 403):
-                open_login_window()
-                body = json.dumps(
-                    {"error": {"message": SESSION_EXPIRED_MESSAGE, "type": "um_session_expired"}}
-                ).encode()
             self.send_response(response.status)
+            self.forward_retry_headers(response)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Access-Control-Allow-Origin", "*")
@@ -2487,6 +3663,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         path = urllib.parse.urlsplit(self.path).path.rstrip("/") or "/"
+        PROXY_STATS["requests"] = int(PROXY_STATS["requests"]) + 1
         if path != "/v1/chat/completions":
             self.close_connection = True
             self.json_response(404, {"error": {"message": f"Unsupported route: {path}"}})
@@ -2527,30 +3704,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
         ).encode()
         connection = None
         try:
-            connection, response = self.upstream_with_retry(
+            connection, response = self.upstream_with_session(
                 "POST", "/api/chat/completions", clean_body
             )
-            if response.status in (401, 403):
-                # The UM session expired while the proxy was running: renew once and
-                # retry, so an expiry the watchdog has not seen yet stays invisible.
-                response.close()
-                connection.close()
-                if renew_token_once():
-                    connection, response = self.upstream(
-                        "POST", "/api/chat/completions", clean_body
-                    )
-                else:
-                    open_login_window()
-                    self.json_response(
-                        401,
-                        {
-                            "error": {
-                                "message": SESSION_EXPIRED_MESSAGE,
-                                "type": "um_session_expired",
-                            }
-                        },
-                    )
-                    return
+            if response is None:
+                return
             content_type = response.getheader("Content-Type", "application/octet-stream")
             if "application/json" in content_type.lower():
                 response_body = response.read()
@@ -2578,6 +3736,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                         response_payload, ensure_ascii=False, separators=(",", ":")
                     ).encode()
                 self.send_response(response.status)
+                self.forward_retry_headers(response)
                 self.send_header("Content-Type", content_type)
                 self.send_header("Content-Length", str(len(response_body)))
                 self.send_header("Access-Control-Allow-Origin", "*")
@@ -2585,6 +3744,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 self.wfile.write(response_body)
                 return
             self.send_response(response.status)
+            self.forward_retry_headers(response)
             self.send_header("Content-Type", content_type)
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "close")
@@ -2662,11 +3822,19 @@ def redirect_output_to_log(path: pathlib.Path) -> None:
 
 
 def serve(args: argparse.Namespace) -> None:
+    global PROXY_STARTED_AT
+    PROXY_STARTED_AT = time.time()
     os.umask(0o077)
     if getattr(args, "ignore_console_events", False):
         ignore_console_events()
     log_file = getattr(args, "log_file", None)
     if log_file:
+        rotated = rotate_log(pathlib.Path(log_file))
+        if rotated:
+            print(
+                f"[{time.strftime('%d/%b/%Y %H:%M:%S')}] rotated the previous log to {rotated}",
+                flush=True,
+            )
         redirect_output_to_log(pathlib.Path(log_file))
     try:
         ensure_private_dir()
@@ -2726,7 +3894,12 @@ def parser() -> argparse.ArgumentParser:
         ("serve", "run the foreground proxy (internal)"),
     ):
         child = sub.add_parser(name, help=help_text)
-        child.add_argument("--port", type=int, default=DEFAULT_PORT)
+        child.add_argument(
+            "--port",
+            type=int,
+            default=None,
+            help="defaults to whichever port a live proxy answers on (8788 or 8787)",
+        )
         if name == "serve":
             child.add_argument(
                 "--ignore-console-events",
@@ -2792,6 +3965,7 @@ def parser() -> argparse.ArgumentParser:
     sub.add_parser("forget-credentials", help="delete the stored UM username/password")
     login = sub.add_parser("login", help="sign in automatically with the stored credentials")
     login.add_argument("--timeout", type=float, default=AUTO_LOGIN_SECONDS)
+    login.add_argument("--background", action="store_true", help="sign in without opening a visible browser")
     login.add_argument("--window", action="store_true", help="accepted for symmetry (always visible)")
     return result
 
@@ -2803,7 +3977,10 @@ def main() -> None:
         except (AttributeError, ValueError):
             pass
     args = parser().parse_args()
-    command = args.command or "setup"
+    the_command = args.command or "setup"
+    if getattr(args, "port", None) is None:
+        args.port = DEFAULT_PORT if the_command == "serve" else detect_port()
+    command = the_command
     actions = {
         "setup": setup,
         "refresh": refresh,

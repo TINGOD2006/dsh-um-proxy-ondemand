@@ -1,4 +1,5 @@
 """Offline regressions; all credentials, browsers, network and taskkill are mocked."""
+import argparse
 import base64
 import importlib.util
 import io
@@ -37,6 +38,9 @@ class Stability(unittest.TestCase):
         self.proxy_patch = patch.object(renew, "ensure_proxy", return_value=True)
         self.proxy_patch.start()
         self.addCleanup(self.proxy_patch.stop)
+        self.takeover_patch = patch.object(renew, "TAKEOVER_FILE", Path("C:/nope/takeover"))
+        self.takeover_patch.start()
+        self.addCleanup(self.takeover_patch.stop)
         # main() tests must never acquire the user's real lock or read credentials.
         self.lock_patch = patch.object(renew, "acquire_lock", return_value=True)
         self.unlock_patch = patch.object(renew, "release_lock")
@@ -104,10 +108,7 @@ class Stability(unittest.TestCase):
             self.assertFalse(renew.run_login(1))
 
     def test_network_failure_is_reported_without_renewal(self):
-        # last_renewal_time() reads the real ~/.um-opencode/renew-watchdog.last-success,
-        # so without pinning it this only passes while that file is absent or older
-        # than PROBE_ERROR_AGE_SECONDS: a recent renewal turns the "probe failed"
-        # branch into "renew anyway" and main() returns 0 instead of 3.
+        # The gateway is unreachable even though the token's JWT is locally valid.
         with patch.object(sys, "argv", ["um-renew.py"]), patch.object(renew, "token_expiry", return_value=time.time()+10000), patch.object(renew, "token_issued", return_value=None), patch.object(renew, "last_renewal_time", return_value=None), patch.object(renew, "read_token", return_value="fake"), patch.object(renew, "gateway_check", return_value=("error", "offline")), patch.object(renew, "run_login") as login, patch.object(renew, "log"):
             self.assertEqual(renew.main(), 3)
             login.assert_not_called()
@@ -258,6 +259,14 @@ class Stability(unittest.TestCase):
         self.assertEqual(models.metadata_for("Example", registry, info, [])["input"], ["text"])
         self.assertEqual(models.metadata_for("Example", registry, {}, [])["input"], ["text", "image"])
 
+    def test_file_upload_does_not_advertise_vision_and_known_model_wins(self):
+        upload = {"info": {"meta": {"capabilities": {"file_upload": True}}}}
+        advertised = {"info": {"meta": {"capabilities": {"vision": True}}}}
+        self.assertEqual(models.metadata_for("Unknown", {}, upload, [])["input"], ["text"])
+        registry = models.load_registry(models.REGISTRY)
+        self.assertEqual(models.metadata_for("gpt-oss-120b", registry, advertised, [])["input"], ["text"])
+        self.assertEqual(models.metadata_for("Qwen3.5-397B-A17B", registry, advertised, [])["input"], ["text", "image"])
+
     def test_check_mode_does_not_write_logs_locks_or_configs(self):
         with tempfile.TemporaryDirectory(prefix="dsh-check-") as directory:
             root = Path(directory)
@@ -273,6 +282,45 @@ class Stability(unittest.TestCase):
                 self.assertEqual(models.main(), 10)
             self.assertEqual(config.read_text(), original)
             self.assertEqual({file.name for file in root.iterdir()}, {"opencode.json", "registry.json", "key"})
+
+    def test_catalog_json_has_no_extra_text_when_direct_fallback_is_used(self):
+        with tempfile.TemporaryDirectory(prefix="dsh-catalog-") as directory:
+            key = Path(directory) / "key"
+            key.write_text("fixture", encoding="utf-8")
+            args = ["sync", "--catalog-json", "--api-key-file", str(key)]
+            with patch.object(sys, "argv", args), patch.object(models, "CATALOG_SOURCE", "gateway"), \
+                 patch.object(models, "fetch_catalog", return_value=[{"id": "Example"}]), \
+                 patch("sys.stdout", io.StringIO()) as output:
+                self.assertEqual(models.main(), 0)
+                self.assertEqual(json.loads(output.getvalue())[0]["id"], "Example")
+
+    def test_auto_apply_success_exits_zero_for_task_scheduler(self):
+        with tempfile.TemporaryDirectory(prefix="dsh-auto-") as directory:
+            root = Path(directory)
+            profile = root / "cordis.patch.yml"
+            profile.write_text(
+                '- id: llm-pi-ai\n  name: "@deepseek-ai/dsh-llm-pi-ai"\n  config:\n'
+                '    providers:\n      um-genai:\n        displayName: UM\n        models: []\n',
+                encoding="utf-8",
+            )
+            key = root / "key"
+            key.write_text("fixture", encoding="utf-8")
+            args = argparse.Namespace(
+                auto=True, apply=False, check=False, catalog_json=False, target="dsh",
+                profile=profile, opencode=root / "opencode.json", registry=models.REGISTRY,
+                api_key_file=key, base_url="http://127.0.0.1:1/v1", log=root / "sync.log",
+            )
+            catalog = [{
+                "id": "DeepSeek-V4.1-Flash-1017", "name": "DeepSeek V4.1 Flash",
+                "max_model_len": 1048576,
+                "info": {"meta": {"capabilities": {"vision": True}}},
+            }]
+            with patch.object(models, "read_runtime", return_value={}), \
+                 patch.object(models, "fetch_catalog", return_value=catalog):
+                self.assertEqual(models.run_sync(args), 0)
+            self.assertIn("DeepSeek-V4.1-Flash-1017", profile.read_text(encoding="utf-8"))
+            status = json.loads((root / "sync.status.json").read_text(encoding="utf-8"))
+            self.assertEqual(status["state"], "updated")
 
     def test_dsh_models_list_accepts_an_inline_empty_array(self):
         # A YAML writer (the settings page's configEditor) emits `models: []` for an
